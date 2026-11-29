@@ -114,6 +114,15 @@ function mesaj(c, metin) {
     o.g = gorunum(m.g);
     const set = odalar.get(o.oda);
     if (set) yayin(set, { t: 'g', id: o.id, g: o.g }, o);
+  } else if (m.t === 's') {
+    // sohbet: odadaki herkese (gönderen dahil) yayınlanır
+    const metin = String(m.m == null ? '' : m.m).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 120);
+    if (!metin) return;
+    const simdi = Date.now();
+    if (simdi - (o.sonSohbet || 0) < 800) { o.gonder(JSON.stringify({ t: 'uyari', msg: 'Çok hızlı yazıyorsun' })); return; }
+    o.sonSohbet = simdi;
+    const set = odalar.get(o.oda);
+    if (set) yayin(set, { t: 's', id: o.id, ad: o.ad, m: metin });
   }
 }
 
