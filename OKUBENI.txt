@@ -1,0 +1,70 @@
+ŞEHRİN EFSANESİ - ONLINE (deneme sürümü)
+
+DOSYALAR
+  server.js        online sunucu (ek paket kurmaya gerek yok)
+  public/          oyun (index.html + lib klasörü)
+  botlar.js        odayı doldurup denemek için sahte oyuncular
+  package.json     internete yüklerken gerekli
+
+1) BİLGİSAYARDA DENE
+  a. nodejs.org adresinden "LTS" sürümünü indir ve kur (İleri, İleri, Bitir).
+  b. ZIP'e sağ tık > "Tümünü ayıkla". (ZIP'in içinden çalıştırma!)
+  c. Çıkan "sehrin-online" klasörünü aç. Üstteki adres çubuğuna tıkla, cmd yaz, Enter.
+  d. Açılan siyah pencereye yaz:      node server.js
+     Windows güvenlik duvarı sorarsa "Erişime izin ver" de.
+  e. Tarayıcıda aç:                   http://localhost:3000
+  f. Ad ve şifre gir > OYNA > Online.
+  g. İkinci oyuncu: yeni bir tarayıcı PENCERESİNDE gizli sekme aç, aynı adrese gir,
+     BAŞKA bir adla giriş yap. İki pencereyi yan yana koy.
+  Siyah pencereyi kapatırsan sunucu kapanır.
+
+2) TELEFONDAN DENE (aynı Wi-Fi)
+  Siyah pencerede "Aynı Wi-Fi'deki telefonda: http://192.168.x.x:3000" yazar.
+  O adresi telefonun tarayıcısına yaz.
+
+3) 20 KİŞİ DOLUNCA YENİ ODA AÇILIYOR MU?
+  Sunucu açıkken aynı klasörde İKİNCİ bir cmd penceresi aç:
+      node botlar.js 20
+  Sonra oyundan Online'a gir: Oda 2'ye düşersin.
+  Oda durumu:   http://localhost:3000/durum
+  Botları kapatmak için o pencerede Ctrl+C.
+
+4) HERKES İNTERNETTEN OYNASIN (Render, ücretsiz plan)
+  a. github.com'da hesap aç > sağ üstte + > New repository > ad: sehrin-online > Create.
+  b. Açılan sayfada "uploading an existing file" yazısına tıkla.
+     sehrin-online klasörünün İÇİNDEKİLERİ (server.js, package.json, botlar.js, public)
+     sürükle bırak > Commit changes.
+     Kontrol: depoda "public/lib/three.min.js" görünmeli.
+     (hesaplar.json dosyasını YÜKLEME.)
+  c. render.com'da "GitHub ile giriş" yap.
+  d. New > Web Service > sehrin-online deposunu seç.
+       Language / Runtime : Node
+       Build Command      : npm install
+       Start Command      : node server.js
+       Instance Type      : Free
+     > Deploy Web Service.
+  e. Birkaç dakika sonra adresin çıkar: https://BIRSEY.onrender.com
+     Arkadaşların bu adrese girip oynayabilir.
+
+  Ücretsiz planın sınırları:
+  - 15 dakika kimse bağlı değilse sunucu uyur; ilk giren yaklaşık 1 dakika bekler.
+  - Sunucu uyuyunca / yeniden kurulunca kayıtlı adlar ve şifreler SİLİNİR.
+    Kalıcı olması için ileride veritabanı eklemek gerekir.
+  - Aylık çalışma saati sınırlıdır (750 saat).
+
+5) SONRA APK
+  Render adresini bana gönder. APK için yapılacaklar:
+  - public/index.html içindeki   const SUNUCU='';   satırına adres yazılacak:
+        const SUNUCU='wss://BIRSEY.onrender.com';
+  - APK'daki assets/index.html bu yeni dosyayla değişecek.
+  - APK'ya İNTERNET İZNİ eklenmeli (şu anki APK'da sadece titreşim izni var,
+    bu eklenmezse online çalışmaz):
+        <uses-permission android:name="android.permission.INTERNET"/>
+  - APK'yı imzaladığın anahtar dosyasını (keystore) sakla; aynı anahtarla
+    imzalanmazsa telefondaki eski uygulamanın üstüne güncellenmez.
+
+DENEME SÜRÜMÜNDE BİLİNMESİ GEREKENLER
+  - Diğer oyuncuların arabasını / yayasını ve adını görürsün. Trafik, yayalar,
+    polis, kırılan direkler ve görevler herkeste ayrıdır.
+  - Para ve arabalar cihazda kayıtlıdır (sunucuda değil).
+  - Gerçek bir şifreni (e-posta, oyun hesabı vb.) KULLANMA; bu deneme sürümü.
