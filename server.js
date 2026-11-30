@@ -9,7 +9,7 @@ const HESAP_DOSYA = path.join(__dirname, 'hesaplar.json');
 // ---------- Hesaplar (şifreler tuzlanıp özetlenerek saklanır) ----------
 let hesaplar = Object.create(null);
 try { Object.assign(hesaplar, JSON.parse(fs.readFileSync(HESAP_DOSYA, 'utf8'))); } catch (e) {}
-const kaydet = () => fs.writeFile(HESAP_DOSYA, JSON.stringify(hesaplar), () => {});
+const kaydet = () => { if (!process.env.FIREBASE_API_KEY) fs.writeFile(HESAP_DOSYA, JSON.stringify(hesaplar), () => {}); };
 const ozet = (key, salt) => crypto.scryptSync(key, salt, 32).toString('hex');
 const AD_KURALI = /^[A-Za-z0-9ÇĞİÖŞÜçğıöşü_ ]{3,16}$/;
 
@@ -22,6 +22,43 @@ function hataSay(ip) {
   let d = denemeler.get(ip);
   if (!d || Date.now() - d.t >= 60000) denemeler.set(ip, d = { n: 0, t: Date.now() });
   d.n++;
+}
+
+// ---------- Firebase Authentication (isteğe bağlı) ----------
+// FIREBASE_API_KEY ortam değişkeni varsa hesaplar Firebase'de tutulur (kalıcı, ücretsiz).
+// Yoksa eski yöntem: hesaplar.json (Render ücretsizde yeniden başlayınca silinir).
+const FB_KEY = process.env.FIREBASE_API_KEY || '';
+const FB_URL = process.env.FIREBASE_AUTH_URL || 'https://identitytoolkit.googleapis.com/v1';
+async function fbIstek(yol, govde) {
+  const r = await fetch(FB_URL + '/' + yol + '?key=' + encodeURIComponent(FB_KEY), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(govde), signal: AbortSignal.timeout(8000)
+  });
+  const j = await r.json().catch(() => ({}));
+  return r.ok ? { ok: true, j } : { ok: false, kod: String((j.error && j.error.message) || 'HATA').split(' ')[0] };
+}
+async function girisFirebase(ad, key, ip) {
+  if (cokDeneme(ip)) return { hata: 'Çok fazla deneme, 1 dakika bekle' };
+  if (typeof ad !== 'string' || !AD_KURALI.test(ad) || ad.trim() !== ad) return { hata: 'Ad 3-16 karakter olmalı (harf, rakam, _ )' };
+  if (typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key)) return { hata: 'Geçersiz şifre verisi' };
+  const k = ad.toLocaleLowerCase('tr-TR');
+  const email = crypto.createHash('sha256').update(k).digest('hex').slice(0, 32) + '@sehrin.game';
+  const kimlik = { email, password: key, returnSecureToken: true };
+  let r = await fbIstek('accounts:signInWithPassword', kimlik);
+  if (r.ok) return { ad: r.j.displayName || ad, k };
+  if (r.kod === 'TOO_MANY_ATTEMPTS_TRY_LATER') return { hata: 'Çok fazla deneme, biraz bekle' };
+  if (r.kod === 'EMAIL_NOT_FOUND' || r.kod === 'INVALID_LOGIN_CREDENTIALS') {
+    const y = await fbIstek('accounts:signUp', kimlik);   // ilk giriş: hesap açılır
+    if (y.ok) {
+      fbIstek('accounts:update', { idToken: y.j.idToken, displayName: ad, returnSecureToken: false }).catch(() => {});
+      return { ad, k };
+    }
+    if (y.kod === 'EMAIL_EXISTS') { hataSay(ip); return { hata: 'Bu ad alınmış ya da şifre yanlış' }; }
+    console.log('Firebase signUp hatası:', y.kod);
+    return { hata: 'Giriş sunucusu şu an yanıt vermiyor, tekrar dene' };
+  }
+  console.log('Firebase signIn hatası:', r.kod);
+  return { hata: 'Giriş sunucusu şu an yanıt vermiyor, tekrar dene' };
 }
 
 function girisYap(ad, key, ip) {
@@ -87,8 +124,17 @@ function mesaj(c, metin) {
   let m; try { m = JSON.parse(metin); } catch (e) { return; }
   if (!m || typeof m !== 'object') return;
   if (!c.oyuncu) {
-    if (m.t !== 'giris') return;
-    const r = girisYap(m.ad, m.key, c.ip);
+    if (m.t !== 'giris' || c.girisde) return;
+    c.girisde = true;
+    Promise.resolve(FB_KEY ? girisFirebase(m.ad, m.key, c.ip) : girisYap(m.ad, m.key, c.ip))
+      .catch(e => { console.log('Giriş hatası:', e && e.message); return { hata: 'Giriş sunucusu şu an yanıt vermiyor, tekrar dene' }; })
+      .then(r => { c.girisde = false; if (!c.kapandi) girisTamam(c, m, r); });
+    return;
+  }
+  hareket(c, m);
+}
+function girisTamam(c, m, r) {
+  {
     if (r.hata) { c.gonder(JSON.stringify({ t: 'hata', msg: r.hata })); return c.kapat(); }
     // aynı hesap zaten oyundaysa eski bağlantıyı kapat
     for (const set of odalar.values()) for (const p of [...set]) if (p.k === r.k) {
@@ -104,8 +150,9 @@ function mesaj(c, metin) {
     }));
     yayin(set, { t: 'girdi', id: o.id, ad: o.ad, g: o.g }, o);
     console.log(o.ad + ' katıldı (Oda ' + o.oda + ': ' + set.size + '/' + ODA_KAPASITE + ')');
-    return;
   }
+}
+function hareket(c, m) {
   const o = c.oyuncu;
   if (m.t === 'd' && Array.isArray(m.d) && m.d.length === 8) {
     // x, y, z, dönüşX, dönüşY, dönüşZ, hız, yaya mı
@@ -205,7 +252,7 @@ server.on('upgrade', (req, sock) => {
     }
   });
   sock.on('error', () => {});
-  sock.on('close', () => { clearInterval(canli); if (c.oyuncu) ayril(c.oyuncu); });
+  sock.on('close', () => { c.kapandi = true; clearInterval(canli); if (c.oyuncu) ayril(c.oyuncu); });
 });
 
 server.listen(PORT, () => {
