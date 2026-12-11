@@ -1,4 +1,6 @@
-// Şehrin Efsanesi — online sunucu. Ek paket gerekmez:  node server.js
+// Şehrin Efsanesi — online sunucu:  node server.js
+// DATABASE_URL ortam değişkeni varsa (Neon / PostgreSQL) hesaplar ve oyun kayıtları kalıcı tutulur.
+// Yoksa eski yöntem: bellekte (sunucu uyuyunca silinir).
 const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto'), os = require('os');
 
 const PORT = process.env.PORT || 3000;
@@ -10,8 +12,83 @@ const HESAP_DOSYA = path.join(__dirname, 'hesaplar.json');
 let hesaplar = Object.create(null);
 try { Object.assign(hesaplar, JSON.parse(fs.readFileSync(HESAP_DOSYA, 'utf8'))); } catch (e) {}
 const kaydet = () => { if (!process.env.FIREBASE_API_KEY) fs.writeFile(HESAP_DOSYA, JSON.stringify(hesaplar), () => {}); };
-const ozet = (key, salt) => crypto.scryptSync(key, salt, 32).toString('hex');
+const ozet = (key, salt) => new Promise((ok, no) => crypto.scrypt(key, salt, 32, (e, b) => e ? no(e) : ok(b.toString('hex'))));
 const AD_KURALI = /^[A-Za-z0-9ÇĞİÖŞÜçğıöşü_ ]{3,16}$/;
+
+// ---------- Kalıcı depo: Neon / PostgreSQL (DATABASE_URL) ----------
+function dbAdresi() {
+  const m = String(process.env.DATABASE_URL || '').match(/postgres(?:ql)?:\/\/[^\s'"]+/);
+  if (!m) return '';
+  try {
+    const u = new URL(m[0]);
+    u.searchParams.delete('channel_binding'); u.searchParams.delete('sslmode');
+    return u.toString();
+  } catch (e) { console.log('DATABASE_URL okunamadı'); return ''; }
+}
+let db = null;
+{
+  const adr = dbAdresi();
+  if (adr) {
+    try {
+      const { Pool } = require('pg');
+      const yerel = /@(localhost|127\.0\.0\.1)[:/]/.test(adr);
+      db = new Pool({ connectionString: adr, ssl: yerel ? false : true, max: 4,
+                      idleTimeoutMillis: 60000, connectionTimeoutMillis: 20000 });
+      db.on('error', e => console.log('Veritabanı bağlantısı koptu (yeniden bağlanılacak):', e.message));
+      console.log('Kalıcı kayıt: PostgreSQL (DATABASE_URL)');
+    } catch (e) { db = null; console.log('pg paketi yüklenemedi, hesaplar bellekte tutulacak:', e.message); }
+  } else console.log('DATABASE_URL yok: hesaplar ve kayıtlar bellekte (sunucu uyuyunca silinir)');
+}
+let tablolar = null;
+function hazir() {
+  if (!tablolar) tablolar = db.query(
+    `CREATE TABLE IF NOT EXISTS se_hesap (k text PRIMARY KEY, ad text NOT NULL, salt text NOT NULL,
+       hash text NOT NULL, olustu timestamptz NOT NULL DEFAULT now());
+     CREATE TABLE IF NOT EXISTS se_kayit (k text PRIMARY KEY REFERENCES se_hesap(k) ON DELETE CASCADE,
+       veri text NOT NULL, surum integer NOT NULL, guncel timestamptz NOT NULL DEFAULT now());`
+  ).catch(e => { tablolar = null; throw e; });
+  return tablolar;
+}
+async function hesapBul(k) {
+  if (!db) return hesaplar[k] || null;
+  await hazir();
+  const r = await db.query('SELECT ad, salt, hash FROM se_hesap WHERE k = $1', [k]);
+  return r.rows[0] || null;
+}
+async function hesapAc(k, ad, salt, hash) {
+  if (!db) { if (hesaplar[k]) return false; hesaplar[k] = { ad, salt, hash }; kaydet(); return true; }
+  await hazir();
+  const r = await db.query('INSERT INTO se_hesap (k, ad, salt, hash) VALUES ($1, $2, $3, $4) ON CONFLICT (k) DO NOTHING RETURNING k',
+                           [k, ad, salt, hash]);
+  return r.rowCount === 1;
+}
+const bellekKayit = new Map();                 // DATABASE_URL yoksa: k -> {veri, surum, guncel}
+async function kayitAl(k) {
+  if (!db) return bellekKayit.get(k) || null;
+  await hazir();
+  const r = await db.query('SELECT veri, surum, guncel FROM se_kayit WHERE k = $1', [k]);
+  const x = r.rows[0];
+  return x ? { veri: x.veri, surum: Number(x.surum), guncel: new Date(x.guncel).getTime() } : null;
+}
+// taban: oyunun bildiği son kayıt sürümü. Başka cihaz arada daha yeni kayıt yazdıysa
+// (ve oyuncu "telefondakini kullan" demediyse) üstüne yazılmaz, çakışma döner.
+async function kayitYaz(k, veri, taban, zorla) {
+  if (!db) {
+    const e = bellekKayit.get(k);
+    if (e && !zorla && e.surum !== taban) return { cakisma: e };
+    const y = { veri, surum: (e ? e.surum : 0) + 1, guncel: Date.now() };
+    bellekKayit.set(k, y);
+    return { surum: y.surum };
+  }
+  await hazir();
+  const r = await db.query(
+    `INSERT INTO se_kayit (k, veri, surum) VALUES ($1, $2, 1)
+     ON CONFLICT (k) DO UPDATE SET veri = EXCLUDED.veri, surum = se_kayit.surum + 1, guncel = now()
+       WHERE $3::boolean OR se_kayit.surum = $4::integer
+     RETURNING surum`, [k, veri, !!zorla, taban | 0]);
+  if (r.rowCount) return { surum: Number(r.rows[0].surum) };
+  return { cakisma: await kayitAl(k) };
+}
 
 const denemeler = new Map();                   // ip -> {n, t}
 function cokDeneme(ip) {
@@ -61,24 +138,59 @@ async function girisFirebase(ad, key, ip) {
   return { hata: 'Giriş sunucusu şu an yanıt vermiyor, tekrar dene' };
 }
 
-function girisYap(ad, key, ip) {
+// Veritabanına geçmeden önce Firebase'de açılmış hesaplar: ad oradaysa yalnız doğru şifreyle taşınır
+async function fbEskiHesap(ad, key) {
+  const k = ad.toLocaleLowerCase('tr-TR');
+  const kimlik = { email: crypto.createHash('sha256').update(k).digest('hex').slice(0, 32) + '@sehrin.game', password: key, returnSecureToken: true };
+  try {
+    const r = await fbIstek('accounts:signInWithPassword', kimlik);
+    if (r.ok) return { durum: 'dogru', ad: r.j.displayName || ad };
+    if (r.kod === 'INVALID_PASSWORD' || r.kod === 'USER_DISABLED') return { durum: 'yanlis' };
+    if (r.kod === 'TOO_MANY_ATTEMPTS_TRY_LATER') return { durum: 'bilinmiyor' };
+    if (r.kod === 'EMAIL_NOT_FOUND' || r.kod === 'INVALID_LOGIN_CREDENTIALS') {
+      const y = await fbIstek('accounts:signUp', kimlik);     // hesap yoksa açılır (Firebase'de de dursun)
+      if (y.ok) { fbIstek('accounts:update', { idToken: y.j.idToken, displayName: ad, returnSecureToken: false }).catch(() => {}); return { durum: 'yok' }; }
+      if (y.kod === 'EMAIL_EXISTS') return { durum: 'yanlis' };
+      if (y.kod === 'TOO_MANY_ATTEMPTS_TRY_LATER') return { durum: 'bilinmiyor' };
+    }
+    if (/^(API|API_KEY_INVALID|CONFIGURATION_NOT_FOUND|OPERATION_NOT_ALLOWED|PROJECT_NOT_FOUND|PERMISSION_DENIED)$/.test(r.kod)) {
+      console.log('Firebase ayarı geçersiz, kontrol atlandı:', r.kod);   // ayar bozuksa yeni hesaplar engellenmesin
+      return { durum: 'yok' };
+    }
+    console.log('Firebase şu an yanıt vermiyor:', r.kod);
+    return { durum: 'bilinmiyor' };
+  } catch (e) { console.log('Firebase ulaşılamadı:', e && e.message); return { durum: 'bilinmiyor' }; }
+}
+
+const dogrulanmis = new Map();                 // k -> key (bu açılışta şifresi doğrulanmış hesaplar)
+async function girisYap(ad, key, ip) {
   if (cokDeneme(ip)) return { hata: 'Çok fazla deneme, 1 dakika bekle' };
   if (typeof ad !== 'string' || !AD_KURALI.test(ad) || ad.trim() !== ad) return { hata: 'Ad 3-16 karakter olmalı (harf, rakam, _ )' };
   if (typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key)) return { hata: 'Geçersiz şifre verisi' };
   const k = ad.toLocaleLowerCase('tr-TR');
-  const h = hesaplar[k];
-  if (!h) {                                    // ilk giriş: hesap açılır
+  let h = await hesapBul(k);
+  if (!h) {                                    // ilk giriş: hesap açılır, ad artık bu oyuncunundur
+    if (db && FB_KEY) {
+      const f = await fbEskiHesap(ad, key);
+      if (f.durum === 'yanlis') { hataSay(ip); return { hata: 'Bu ad alınmış ya da şifre yanlış' }; }
+      if (f.durum === 'bilinmiyor') return { hata: 'Giriş sunucusu şu an yanıt vermiyor, tekrar dene' };
+      if (f.ad) ad = f.ad;
+    }
     const salt = crypto.randomBytes(16).toString('hex');
-    hesaplar[k] = { ad, salt, hash: ozet(key, salt) };
-    kaydet();
-    return { ad, k };
+    if (await hesapAc(k, ad, salt, await ozet(key, salt))) { dogrulanmis.set(k, key); return { ad, k, yeni: true }; }
+    h = await hesapBul(k);                     // aynı anda başkası aldıysa
+    if (!h) return { hata: 'Giriş sunucusu şu an yanıt vermiyor, tekrar dene' };
   }
-  if (!crypto.timingSafeEqual(Buffer.from(ozet(key, h.salt), 'hex'), Buffer.from(h.hash, 'hex'))) {
+  if (dogrulanmis.get(k) === key) return { ad: h.ad, k };
+  if (!crypto.timingSafeEqual(Buffer.from(await ozet(key, h.salt), 'hex'), Buffer.from(h.hash, 'hex'))) {
     hataSay(ip);
     return { hata: 'Bu ad alınmış ya da şifre yanlış' };
   }
+  dogrulanmis.set(k, key);
   return { ad: h.ad, k };
 }
+// Veritabanı varsa hesaplar orada; yoksa Firebase (ayarlıysa); o da yoksa bellekte
+const girisFn = (ad, key, ip) => (!db && FB_KEY) ? girisFirebase(ad, key, ip) : girisYap(ad, key, ip);
 
 // ---------- Odalar ----------
 const odalar = new Map();                      // numara -> Set(oyuncu)
@@ -126,7 +238,7 @@ function mesaj(c, metin) {
   if (!c.oyuncu) {
     if (m.t !== 'giris' || c.girisde) return;
     c.girisde = true;
-    Promise.resolve(FB_KEY ? girisFirebase(m.ad, m.key, c.ip) : girisYap(m.ad, m.key, c.ip))
+    Promise.resolve().then(() => girisFn(m.ad, m.key, c.ip))
       .catch(e => { console.log('Giriş hatası:', e && e.message); return { hata: 'Giriş sunucusu şu an yanıt vermiyor, tekrar dene' }; })
       .then(r => { c.girisde = false; if (!c.kapandi) girisTamam(c, m, r); });
     return;
@@ -185,9 +297,62 @@ setInterval(() => {
 
 // ---------- Web sayfası ----------
 const TURLER = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.png': 'image/png' };
+
+// ---------- Bulut kayıt API'si (oyun buraya POST eder) ----------
+//   /api/giris   {ad, key}                     -> {ok, ad, kayit:{veri, surum, guncel} | null}
+//   /api/kaydet  {ad, key, veri, surum, zorla} -> {ok, surum}  |  409 {hata:'cakisma', kayit}
+const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'POST, OPTIONS',
+               'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '86400' };
+const KAYIT_SINIR = 250000;                    // bir oyun kaydı en fazla ~250 KB
+const sonKayit = new Map();                    // k -> son kayıt zamanı
+function cevap(res, kod, nesne) {
+  res.writeHead(kod, Object.assign({ 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }, CORS));
+  res.end(JSON.stringify(nesne));
+}
+function govdeOku(req, sinir) {
+  return new Promise(ok => {
+    const parcalar = []; let n = 0, bitti = false;
+    req.on('data', p => { if (bitti) return; n += p.length; if (n > sinir) { bitti = true; ok(null); req.resume(); } else parcalar.push(p); });
+    req.on('end', () => { if (!bitti) { bitti = true; ok(Buffer.concat(parcalar).toString('utf8')); } });
+    req.on('error', () => { if (!bitti) { bitti = true; ok(null); } });
+  });
+}
+async function api(req, res, yol, ip) {
+  if (req.method === 'OPTIONS') { res.writeHead(204, CORS); return res.end(); }
+  if (req.method !== 'POST') return cevap(res, 405, { hata: 'POST kullan' });
+  if (yol !== '/api/giris' && yol !== '/api/kaydet') return cevap(res, 404, { hata: 'Bulunamadı' });
+  const metin = await govdeOku(req, KAYIT_SINIR * 2 + 4096);
+  if (metin === null) return cevap(res, 413, { hata: 'Kayıt çok büyük' });
+  let m; try { m = JSON.parse(metin); } catch (e) { return cevap(res, 400, { hata: 'Bozuk istek' }); }
+  if (!m || typeof m !== 'object') return cevap(res, 400, { hata: 'Bozuk istek' });
+  const g = await girisFn(m.ad, m.key, ip);
+  if (g.hata) return cevap(res, /yanıt vermiyor|Çok fazla|bekle/.test(g.hata) ? 503 : 403, { hata: g.hata });
+  if (yol === '/api/giris') {
+    console.log(g.ad + (g.yeni ? ' hesap açtı' : ' giriş yaptı'));
+    return cevap(res, 200, { ok: true, ad: g.ad, kayit: await kayitAl(g.k) });
+  }
+  const veri = typeof m.veri === 'string' ? m.veri : '';
+  let gecerli = veri.length > 1 && veri.length <= KAYIT_SINIR;
+  if (gecerli) try { const o = JSON.parse(veri); gecerli = !!o && typeof o === 'object' && !Array.isArray(o); } catch (e) { gecerli = false; }
+  if (!gecerli) return cevap(res, 400, { hata: 'Geçersiz kayıt' });
+  const simdi = Date.now();
+  if (simdi - (sonKayit.get(g.k) || 0) < 2000) return cevap(res, 429, { hata: 'Çok sık kayıt' });
+  sonKayit.set(g.k, simdi);
+  const r = await kayitYaz(g.k, veri, Number(m.surum) || 0, m.zorla === true);
+  if (r.cakisma) return cevap(res, 409, { hata: 'cakisma', kayit: r.cakisma });
+  return cevap(res, 200, { ok: true, surum: r.surum });
+}
+
 const server = http.createServer((req, res) => {
   let yol;
   try { yol = decodeURIComponent(req.url.split('?')[0]); } catch (e) { res.writeHead(400); return res.end(); }
+  if (yol.startsWith('/api/')) {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',').pop().trim();
+    return api(req, res, yol, ip).catch(e => {
+      console.log('API hatası:', e && e.message);
+      if (!res.headersSent) cevap(res, 503, { hata: 'Sunucu şu an yanıt vermiyor, biraz sonra tekrar dene' });
+    });
+  }
   if (yol === '/durum') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
     return res.end(JSON.stringify({ odalar: [...odalar].map(([no, s]) => ({ oda: no, oyuncu: s.size })) }));
@@ -257,6 +422,7 @@ server.on('upgrade', (req, sock) => {
 
 server.listen(PORT, () => {
   console.log('Şehrin Efsanesi sunucusu çalışıyor.');
+  if (db) hazir().then(() => console.log('Veritabanı hazır')).catch(e => console.log('Veritabanına bağlanılamadı:', e.message));
   console.log('  Bu bilgisayarda:  http://localhost:' + PORT);
   for (const liste of Object.values(os.networkInterfaces()))
     for (const a of liste || []) if (a.family === 'IPv4' && !a.internal) console.log('  Aynı Wi-Fi\'deki telefonda:  http://' + a.address + ':' + PORT);
