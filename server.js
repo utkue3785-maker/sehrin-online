@@ -48,7 +48,12 @@ function hazir() {
        veri text NOT NULL, surum integer NOT NULL, guncel timestamptz NOT NULL DEFAULT now());
      ALTER TABLE se_hesap ADD COLUMN IF NOT EXISTS son_giris timestamptz;
      CREATE TABLE IF NOT EXISTS se_ozet (gun date PRIMARY KEY, aktif integer NOT NULL DEFAULT 0, tepe integer NOT NULL DEFAULT 0);
-     CREATE TABLE IF NOT EXISTS se_yasak (k text PRIMARY KEY, ad text NOT NULL, sebep text, tarih timestamptz NOT NULL DEFAULT now());`
+     CREATE TABLE IF NOT EXISTS se_yasak (k text PRIMARY KEY, ad text NOT NULL, sebep text, tarih timestamptz NOT NULL DEFAULT now());
+     ALTER TABLE se_hesap ADD COLUMN IF NOT EXISTS sure bigint NOT NULL DEFAULT 0;
+     CREATE TABLE IF NOT EXISTS se_sohbet (id bigserial PRIMARY KEY, tarih timestamptz NOT NULL DEFAULT now(),
+       oda integer NOT NULL, k text NOT NULL, ad text NOT NULL, metin text NOT NULL);
+     CREATE INDEX IF NOT EXISTS se_sohbet_k ON se_sohbet (k, id);
+     CREATE INDEX IF NOT EXISTS se_sohbet_tarih ON se_sohbet (tarih);`
   ).then(() => db.query('SELECT k, ad, sebep, tarih FROM se_yasak'))
    .then(r => { yasakli.clear(); for (const x of r.rows) yasakli.set(x.k, { ad: x.ad, sebep: x.sebep, tarih: new Date(x.tarih).getTime() }); })
    .catch(e => { tablolar = null; throw e; });
@@ -108,9 +113,9 @@ const ozetAl = gun => { if (!bellekOzet.has(gun)) bellekOzet.set(gun, { aktif: 0
 function etkinlik(k, ad, yer) {                 // oyuncu görüldü: son görülme + günlük aktif sayısı
   if (!k) return;
   const a = aktif.get(k);
-  if (a) { a.t = Date.now(); a.ad = ad || a.ad; if (yer === 'online' || a.yer !== 'online') a.yer = yer; }
-  else aktif.set(k, { ad, t: Date.now(), yer });
-  if (aktif.size > 5000) for (const [kk, v] of aktif) if (Date.now() - v.t > 86400000) aktif.delete(kk);
+  if (a) { sureEkle(a); a.ad = ad || a.ad; if (yer === 'online' || a.yer !== 'online') a.yer = yer; }
+  else aktif.set(k, { ad, t: Date.now(), yer, bek: 0 });
+  if (aktif.size > 5000) for (const [kk, v] of aktif) if (Date.now() - v.t > 86400000 && !v.bek) aktif.delete(kk);
   const gun = trGun(), anahtar = gun + '|' + k;
   if (bugunSayilan.has(anahtar)) return;
   if (bugunSayilan.size > 20000) bugunSayilan.clear();
@@ -124,6 +129,67 @@ function etkinlik(k, ad, yer) {                 // oyuncu görüldü: son görü
        ON CONFLICT (gun) DO UPDATE SET aktif = se_ozet.aktif + 1`, [gun]) : null)
     .catch(e => console.log('İstatistik yazılamadı:', e.message));
 }
+// Tahmini oynama süresi: oyuncu oyundayken en geç 90 sn'de bir görülür (online hareket ya da bulut kaydı).
+// İki görülme arası 4 dakikadan kısaysa o süre oynanmış sayılır; dakikada bir veritabanına eklenir.
+const SURE_ARALIK = 240000;
+const bellekSure = new Map();                   // DATABASE_URL yoksa: k -> saniye
+function sureEkle(a) { const t = Date.now(), f = t - a.t; if (f > 0 && f <= SURE_ARALIK) a.bek = (a.bek || 0) + f; a.t = t; }
+const bekleyenSure = k => { const a = aktif.get(k); return a ? Math.floor((a.bek || 0) / 1000) : 0; };
+let sureYaziyor = false;
+async function sureYaz() {
+  if (sureYaziyor) return;
+  const l = [];
+  for (const [k, a] of aktif) if (a.bek >= 1000) { const sn = Math.floor(a.bek / 1000); a.bek -= sn * 1000; l.push({ k, s: sn }); }
+  if (!l.length) return;
+  if (!db) { for (const x of l) bellekSure.set(x.k, (bellekSure.get(x.k) || 0) + x.s); return; }
+  sureYaziyor = true;
+  try {
+    await hazir();
+    await db.query(`UPDATE se_hesap h SET sure = h.sure + v.s FROM json_to_recordset($1::json) AS v(k text, s bigint) WHERE h.k = v.k`, [JSON.stringify(l)]);
+  } catch (e) {
+    for (const x of l) { const a = aktif.get(x.k); if (a) a.bek += x.s * 1000; }
+    console.log('Oynama süresi yazılamadı:', e.message);
+  } finally { sureYaziyor = false; }
+}
+setInterval(sureYaz, 60000);
+
+// ---------- Sohbet kaydı (kötüye kullanımı denetlemek için 7 gün saklanır) ----------
+const SOHBET_GUN = 7;
+const sohbetKuyruk = [], bellekSohbet = [];
+let sohbetNo = 0, sohbetYaziyor = false;
+function sohbetKaydet(o, metin) {
+  const x = { id: ++sohbetNo, tarih: Date.now(), oda: o.oda | 0, k: o.k, ad: o.ad, metin };
+  if (!db) { bellekSohbet.push(x); if (bellekSohbet.length > 1000) bellekSohbet.shift(); return; }
+  sohbetKuyruk.push(x); if (sohbetKuyruk.length > 3000) sohbetKuyruk.splice(0, sohbetKuyruk.length - 3000);
+}
+async function sohbetYaz() {
+  if (!db || sohbetYaziyor || !sohbetKuyruk.length) return;
+  sohbetYaziyor = true;
+  const l = sohbetKuyruk.splice(0, 500);
+  try {
+    await hazir();
+    await db.query(`INSERT INTO se_sohbet (tarih, oda, k, ad, metin)
+       SELECT to_timestamp(v.t / 1000.0), v.oda, v.k, v.ad, v.metin
+         FROM json_to_recordset($1::json) AS v(t bigint, oda integer, k text, ad text, metin text)`,
+      [JSON.stringify(l.map(x => ({ t: x.tarih, oda: x.oda, k: x.k, ad: x.ad, metin: x.metin })))]);
+  } catch (e) {
+    sohbetKuyruk.unshift(...l); if (sohbetKuyruk.length > 3000) sohbetKuyruk.length = 3000;
+    console.log('Sohbet yazılamadı:', e.message);
+  } finally { sohbetYaziyor = false; }
+}
+function sohbetTemizle() {
+  if (db) hazir().then(() => db.query(`DELETE FROM se_sohbet WHERE tarih < now() - interval '${SOHBET_GUN} days'`)).catch(() => {});
+  const sinir = Date.now() - SOHBET_GUN * 86400000;
+  while (bellekSohbet.length && bellekSohbet[0].tarih < sinir) bellekSohbet.shift();
+}
+setInterval(sohbetYaz, 5000);
+setInterval(sohbetTemizle, 3600000);
+setTimeout(sohbetTemizle, 60000);
+// Render yeniden başlatırken bekleyenleri kaydet
+process.on('SIGTERM', () => {
+  Promise.race([Promise.all([sohbetYaz(), sureYaz()]), new Promise(ok => setTimeout(ok, 4000))]).finally(() => process.exit(0));
+});
+
 const onlineSayi = () => { let n = 0; for (const s of odalar.values()) n += s.size; return n; };
 function tepeIsle() {                           // günün en kalabalık anı
   const gun = trGun(), n = onlineSayi();
@@ -320,7 +386,7 @@ function hareket(c, m) {
   if (m.t === 'd' && Array.isArray(m.d) && m.d.length === 8) {
     // x, y, z, dönüşX, dönüşY, dönüşZ, hız, yaya mı
     o.d = m.d.map(v => Math.round(sayi(v, -1e7, 1e7) * 1000) / 1000);
-    const a = aktif.get(o.k); if (a) a.t = Date.now();
+    const a = aktif.get(o.k); if (a) sureEkle(a);
   } else if (m.t === 'g') {
     o.g = gorunum(m.g);
     const set = odalar.get(o.oda);
@@ -334,6 +400,7 @@ function hareket(c, m) {
     o.sonSohbet = simdi;
     const set = odalar.get(o.oda);
     if (set) yayin(set, { t: 's', id: o.id, ad: o.ad, m: metin });
+    sohbetKaydet(o, metin);
   }
 }
 
@@ -506,7 +573,127 @@ async function yonetimApi(req, res, yol, ip) {
     console.log('Yönetim: ' + gosterilen + ' yasaklandı');
     return yanit(200, { ok: true });
   }
+  if (yol === '/api/yonetim/oyuncular') return yanit(200, await oyuncuListe(m));
+  if (yol === '/api/yonetim/oyuncu') { const r = await oyuncuDetay(m); return yanit(r.hata ? 404 : 200, r); }
+  if (yol === '/api/yonetim/sohbet') return yanit(200, await sohbetListe(m));
+  if (yol === '/api/yonetim/sil') {                 // hesap silme isteği (gizlilik sayfasındaki 30 gün sözü için)
+    const k = String(m.ad || '').trim().toLocaleLowerCase('tr-TR');
+    if (!AD_KURALI.test(k)) return yanit(400, { hata: 'Geçersiz oyuncu adı' });
+    for (const p of oyuncuBul(p => p.k === k)) disariAt(p, 'Hesabın silindi');
+    let n = 0;
+    if (db) {
+      await hazir(); await sohbetYaz();
+      await db.query('DELETE FROM se_sohbet WHERE k = $1', [k]);
+      await db.query('DELETE FROM se_yasak WHERE k = $1', [k]);
+      n = (await db.query('DELETE FROM se_hesap WHERE k = $1 RETURNING k', [k])).rowCount;   // bulut kaydı da birlikte silinir
+    } else {
+      if (hesaplar[k]) { delete hesaplar[k]; kaydet(); n = 1; }
+      bellekKayit.delete(k); bellekGiris.delete(k); bellekSure.delete(k);
+      for (let i = bellekSohbet.length - 1; i >= 0; i--) if (bellekSohbet[i].k === k) bellekSohbet.splice(i, 1);
+    }
+    for (let i = sohbetKuyruk.length - 1; i >= 0; i--) if (sohbetKuyruk[i].k === k) sohbetKuyruk.splice(i, 1);
+    aktif.delete(k); dogrulanmis.delete(k); yasakli.delete(k); sonKayit.delete(k);
+    console.log('Yönetim: ' + k + ' hesabı silindi');
+    return yanit(n ? 200 : 404, n ? { ok: true } : { hata: 'Bu adla kayıtlı oyuncu yok' });
+  }
   return yanit(404, { hata: 'Bulunamadı' });
+}
+const KAYIT_ALANLARI = `
+  CASE WHEN (j->>'money') ~ '^-?[0-9]+([.][0-9]+)?$' THEN (j->>'money')::numeric ELSE 0 END AS para,
+  CASE WHEN jsonb_typeof(j->'owned') = 'array' THEN jsonb_array_length(j->'owned') ELSE 0 END AS arac,
+  CASE WHEN jsonb_typeof(j->'ev') = 'object' THEN (SELECT count(*) FROM jsonb_object_keys(j->'ev')) ELSE 0 END AS ev,
+  CASE WHEN (j->>'earn') ~ '^-?[0-9]+([.][0-9]+)?$' THEN (j->>'earn')::numeric ELSE 0 END AS kazanc`;
+const SIRALAR = { son: 'GREATEST(h.son_giris, k.guncel) DESC NULLS LAST', para: 'x.para DESC', kazanc: 'x.kazanc DESC', sure: 'h.sure DESC',
+                  arac: 'x.arac DESC', yeni: 'h.olustu DESC', ad: 'h.k ASC' };
+const zaman = v => v ? new Date(v).getTime() : 0;
+const sonGorulme = (k, ...t) => Math.max(0, (aktif.get(k) || {}).t || 0, ...t.map(zaman));
+function onlineHarita() { const m = new Map(); for (const [no, set] of odalar) for (const p of set) m.set(p.k, no); return m; }
+function kayitOzet(veri) {
+  let o = null; try { o = veri ? JSON.parse(veri) : null; } catch (e) {}
+  o = o && typeof o === 'object' ? o : {};
+  return { para: sayiAl(o.money), arac: Array.isArray(o.owned) ? o.owned.length : 0,
+           ev: o.ev && typeof o.ev === 'object' ? Object.keys(o.ev).length : 0, kazanc: sayiAl(o.earn) };
+}
+async function oyuncuListe(m) {
+  const ara = String(m.ara || '').trim().toLocaleLowerCase('tr-TR').slice(0, 16);
+  const sira = Object.prototype.hasOwnProperty.call(SIRALAR, m.sirala) ? m.sirala : 'son';
+  const ADET = 50, sayfa = Math.max(0, Math.min(10000, Number(m.sayfa) | 0));
+  const online = onlineHarita();
+  let satirlar, toplam;
+  if (db) {
+    await hazir();
+    const [r, c] = await Promise.all([
+      db.query(`SELECT h.k, h.ad, h.olustu, h.son_giris, h.sure, k.guncel, x.para, x.arac, x.ev, x.kazanc
+         FROM se_hesap h LEFT JOIN se_kayit k ON k.k = h.k
+         CROSS JOIN LATERAL (SELECT ${KAYIT_ALANLARI} FROM (SELECT k.veri::jsonb AS j) AS s) AS x
+         WHERE position($1::text in h.k) > 0 ORDER BY ${SIRALAR[sira]}, h.k LIMIT ${ADET} OFFSET $2`, [ara, sayfa * ADET]),
+      db.query('SELECT count(*) AS n FROM se_hesap WHERE position($1::text in k) > 0', [ara])
+    ]);
+    toplam = sayiAl(c.rows[0] && c.rows[0].n);
+    satirlar = r.rows.map(x => ({ k: x.k, ad: x.ad, olustu: zaman(x.olustu), son: sonGorulme(x.k, x.son_giris, x.guncel), sure: sayiAl(x.sure) + bekleyenSure(x.k),
+      guncel: zaman(x.guncel), para: sayiAl(x.para), arac: sayiAl(x.arac), ev: sayiAl(x.ev), kazanc: sayiAl(x.kazanc) }));
+  } else {
+    const l = Object.keys(hesaplar).filter(k => k.includes(ara)).map(k => {
+      const v = bellekKayit.get(k), g = bellekGiris.get(k) || {}, a = aktif.get(k);
+      return Object.assign({ k, ad: hesaplar[k].ad, olustu: g.olustu || 0, son: a ? a.t : 0, sure: (bellekSure.get(k) || 0) + bekleyenSure(k),
+        guncel: v ? v.guncel : 0 }, kayitOzet(v && v.veri));
+    });
+    const al = { son: 'son', para: 'para', kazanc: 'kazanc', sure: 'sure', arac: 'arac', yeni: 'olustu' }[sira];
+    l.sort((a, b) => al ? (b[al] - a[al]) || a.k.localeCompare(b.k) : a.k.localeCompare(b.k, 'tr'));
+    toplam = l.length; satirlar = l.slice(sayfa * ADET, sayfa * ADET + ADET);
+  }
+  for (const x of satirlar) { x.oda = online.get(x.k) || 0; x.yasak = yasakli.has(x.k); delete x.k; }
+  return { toplam, sayfa, adet: ADET, sirala: sira, oyuncular: satirlar };
+}
+async function oyuncuDetay(m) {
+  const k = String(m.ad || '').trim().toLocaleLowerCase('tr-TR');
+  if (!AD_KURALI.test(k)) return { hata: 'Geçersiz oyuncu adı' };
+  let h;
+  if (db) {
+    await hazir(); await sohbetYaz();
+    const [r, s] = await Promise.all([
+      db.query(`SELECT h.ad, h.olustu, h.son_giris, h.sure, k.veri, k.surum, k.guncel FROM se_hesap h
+         LEFT JOIN se_kayit k ON k.k = h.k WHERE h.k = $1`, [k]),
+      db.query('SELECT tarih, oda, metin FROM se_sohbet WHERE k = $1 ORDER BY id DESC LIMIT 60', [k])
+    ]);
+    if (!r.rows[0]) return { hata: 'Bu adla kayıtlı oyuncu yok' };
+    const x = r.rows[0];
+    h = { ad: x.ad, olustu: zaman(x.olustu), son: sonGorulme(k, x.son_giris, x.guncel), sure: sayiAl(x.sure) + bekleyenSure(k), veri: x.veri,
+          surum: sayiAl(x.surum), guncel: zaman(x.guncel), sohbet: s.rows.map(y => ({ tarih: zaman(y.tarih), oda: y.oda, metin: y.metin })) };
+  } else {
+    if (!hesaplar[k]) return { hata: 'Bu adla kayıtlı oyuncu yok' };
+    const v = bellekKayit.get(k), a = aktif.get(k);
+    h = { ad: hesaplar[k].ad, olustu: (bellekGiris.get(k) || {}).olustu || 0, son: a ? a.t : 0, sure: (bellekSure.get(k) || 0) + bekleyenSure(k),
+          veri: v ? v.veri : null, surum: v ? v.surum : 0, guncel: v ? v.guncel : 0,
+          sohbet: bellekSohbet.filter(y => y.k === k).slice(-60).reverse().map(y => ({ tarih: y.tarih, oda: y.oda, metin: y.metin })) };
+  }
+  let kayit = null; try { kayit = h.veri ? JSON.parse(h.veri) : null; } catch (e) {}
+  if (kayit && Array.isArray(kayit.iapT)) kayit.iapT = kayit.iapT.length;     // satın alma kodları yerine sayısı
+  delete h.veri; h.kayit = kayit;
+  const p = oyuncuBul(o => o.k === k)[0], a = aktif.get(k);
+  h.online = p ? { id: p.id, oda: p.oda, arac: p.g.car, hiz: p.d ? Math.round(Math.abs(p.d[6]) * 3.6) : 0, yaya: !!(p.d && p.d[7]),
+                   sure: Math.round((Date.now() - (p.giris || Date.now())) / 1000) } : null;
+  h.gorulme = a ? { once: Math.round((Date.now() - a.t) / 1000), yer: a.yer } : null;
+  h.yasak = yasakli.get(k) || null;
+  return h;
+}
+async function sohbetListe(m) {
+  const oda = Math.max(0, Math.min(100000, Number(m.oda) | 0));
+  const sade = t => String(t).toLocaleLowerCase('tr-TR').replace(/ı/g, 'i');   // Türkçe büyük/küçük harf farkını yok say
+  const ara = sade(String(m.ara || '').trim().slice(0, 40));
+  let l;
+  if (db) {
+    await hazir(); await sohbetYaz();
+    const r = await db.query(`SELECT id, tarih, oda, ad, metin FROM se_sohbet
+       WHERE ($1::integer = 0 OR oda = $1::integer) AND ($2::text = '' OR position($2::text in translate(lower(ad || ' ' || metin), 'ıİI', 'iii')) > 0)
+       ORDER BY id DESC LIMIT 200`, [oda, ara]);
+    l = r.rows.map(x => ({ id: sayiAl(x.id), tarih: zaman(x.tarih), oda: x.oda, ad: x.ad, metin: x.metin }));
+  } else {
+    l = bellekSohbet.filter(x => (!oda || x.oda === oda) && (!ara || sade(x.ad + ' ' + x.metin).includes(ara)))
+      .slice(-200).reverse().map(x => ({ id: x.id, tarih: x.tarih, oda: x.oda, ad: x.ad, metin: x.metin }));
+  }
+  const odaSay = [...odalar].sort((a, b) => a[0] - b[0]).map(([no, set]) => ({ oda: no, n: set.size }));
+  return { mesajlar: l, odalar: odaSay, gun: SOHBET_GUN };
 }
 const YONETIM_HTML = path.join(__dirname, 'yonetim.html');
 
