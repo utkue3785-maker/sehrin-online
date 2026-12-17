@@ -45,8 +45,13 @@ function hazir() {
     `CREATE TABLE IF NOT EXISTS se_hesap (k text PRIMARY KEY, ad text NOT NULL, salt text NOT NULL,
        hash text NOT NULL, olustu timestamptz NOT NULL DEFAULT now());
      CREATE TABLE IF NOT EXISTS se_kayit (k text PRIMARY KEY REFERENCES se_hesap(k) ON DELETE CASCADE,
-       veri text NOT NULL, surum integer NOT NULL, guncel timestamptz NOT NULL DEFAULT now());`
-  ).catch(e => { tablolar = null; throw e; });
+       veri text NOT NULL, surum integer NOT NULL, guncel timestamptz NOT NULL DEFAULT now());
+     ALTER TABLE se_hesap ADD COLUMN IF NOT EXISTS son_giris timestamptz;
+     CREATE TABLE IF NOT EXISTS se_ozet (gun date PRIMARY KEY, aktif integer NOT NULL DEFAULT 0, tepe integer NOT NULL DEFAULT 0);
+     CREATE TABLE IF NOT EXISTS se_yasak (k text PRIMARY KEY, ad text NOT NULL, sebep text, tarih timestamptz NOT NULL DEFAULT now());`
+  ).then(() => db.query('SELECT k, ad, sebep, tarih FROM se_yasak'))
+   .then(r => { yasakli.clear(); for (const x of r.rows) yasakli.set(x.k, { ad: x.ad, sebep: x.sebep, tarih: new Date(x.tarih).getTime() }); })
+   .catch(e => { tablolar = null; throw e; });
   return tablolar;
 }
 async function hesapBul(k) {
@@ -88,6 +93,47 @@ async function kayitYaz(k, veri, taban, zorla) {
      RETURNING surum`, [k, veri, !!zorla, taban | 0]);
   if (r.rowCount) return { surum: Number(r.rows[0].surum) };
   return { cakisma: await kayitAl(k) };
+}
+
+// ---------- İstatistik (yönetim paneli için) ----------
+const BASLANGIC = Date.now();
+const trGun = (t) => new Date(t || Date.now()).toLocaleDateString('en-CA', { timeZone: 'Europe/Istanbul' });  // 2026-12-17
+const aktif = new Map();                        // k -> {ad, t: son görülme, yer: 'online' | 'oyun'}
+const bugunSayilan = new Set();                 // "gün|k": bugün sayılmış hesaplar (tekrar yazmamak için)
+const bellekOzet = new Map();                   // DATABASE_URL yoksa: gün -> {aktif, tepe}
+const bellekGiris = new Map();                  // DATABASE_URL yoksa: k -> {ad, olustu}
+let tepe = { gun: '', n: 0 };
+const yasakli = new Map();                      // k -> {ad, sebep, tarih}
+const ozetAl = gun => { if (!bellekOzet.has(gun)) bellekOzet.set(gun, { aktif: 0, tepe: 0 }); return bellekOzet.get(gun); };
+function etkinlik(k, ad, yer) {                 // oyuncu görüldü: son görülme + günlük aktif sayısı
+  if (!k) return;
+  const a = aktif.get(k);
+  if (a) { a.t = Date.now(); a.ad = ad || a.ad; if (yer === 'online' || a.yer !== 'online') a.yer = yer; }
+  else aktif.set(k, { ad, t: Date.now(), yer });
+  if (aktif.size > 5000) for (const [kk, v] of aktif) if (Date.now() - v.t > 86400000) aktif.delete(kk);
+  const gun = trGun(), anahtar = gun + '|' + k;
+  if (bugunSayilan.has(anahtar)) return;
+  if (bugunSayilan.size > 20000) bugunSayilan.clear();
+  bugunSayilan.add(anahtar);
+  if (!db) { ozetAl(gun).aktif++; return; }
+  // Hesabın bugünkü ilk girişiyse günün aktif sayısını bir artır (yeniden başlatmada iki kez sayılmaz)
+  hazir().then(() => db.query(
+    `UPDATE se_hesap SET son_giris = now() WHERE k = $1
+       AND (son_giris IS NULL OR (son_giris AT TIME ZONE 'Europe/Istanbul')::date < $2::date) RETURNING k`, [k, gun]))
+    .then(r => r.rowCount ? db.query(`INSERT INTO se_ozet (gun, aktif) VALUES ($1::date, 1)
+       ON CONFLICT (gun) DO UPDATE SET aktif = se_ozet.aktif + 1`, [gun]) : null)
+    .catch(e => console.log('İstatistik yazılamadı:', e.message));
+}
+const onlineSayi = () => { let n = 0; for (const s of odalar.values()) n += s.size; return n; };
+function tepeIsle() {                           // günün en kalabalık anı
+  const gun = trGun(), n = onlineSayi();
+  if (tepe.gun !== gun) tepe = { gun, n: 0 };
+  if (n <= tepe.n) return;
+  tepe.n = n;
+  if (!db) { const o = ozetAl(gun); o.tepe = Math.max(o.tepe, n); return; }
+  hazir().then(() => db.query(`INSERT INTO se_ozet (gun, tepe) VALUES ($1::date, $2)
+     ON CONFLICT (gun) DO UPDATE SET tepe = GREATEST(se_ozet.tepe, EXCLUDED.tepe)`, [gun, n]))
+    .catch(e => console.log('İstatistik yazılamadı:', e.message));
 }
 
 const denemeler = new Map();                   // ip -> {n, t}
@@ -190,7 +236,11 @@ async function girisYap(ad, key, ip) {
   return { ad: h.ad, k };
 }
 // Veritabanı varsa hesaplar orada; yoksa Firebase (ayarlıysa); o da yoksa bellekte
-const girisFn = (ad, key, ip) => (!db && FB_KEY) ? girisFirebase(ad, key, ip) : girisYap(ad, key, ip);
+async function girisFn(ad, key, ip) {
+  const r = (!db && FB_KEY) ? await girisFirebase(ad, key, ip) : await girisYap(ad, key, ip);
+  if (!r.hata && yasakli.has(r.k)) return { hata: 'Bu hesap kurallara uymadığı için kapatıldı' };
+  return r;
+}
 
 // ---------- Odalar ----------
 const odalar = new Map();                      // numara -> Set(oyuncu)
@@ -253,8 +303,9 @@ function girisTamam(c, m, r) {
       p.gonder(JSON.stringify({ t: 'hata', msg: 'Bu hesapla başka yerden girildi' }));
       ayril(p); p.kapat();
     }
-    const o = c.oyuncu = { id: ++sonId, ad: r.ad, k: r.k, g: gorunum(m.g), d: null, gonder: c.gonder, kapat: c.kapat };
+    const o = c.oyuncu = { id: ++sonId, ad: r.ad, k: r.k, g: gorunum(m.g), d: null, gonder: c.gonder, kapat: c.kapat, giris: Date.now() };
     odayaKoy(o);
+    etkinlik(o.k, o.ad, 'online'); tepeIsle();
     const set = odalar.get(o.oda);
     c.gonder(JSON.stringify({
       t: 'hosgeldin', id: o.id, ad: o.ad, oda: o.oda, slot: o.slot, kap: ODA_KAPASITE, saat: Date.now(),
@@ -269,6 +320,7 @@ function hareket(c, m) {
   if (m.t === 'd' && Array.isArray(m.d) && m.d.length === 8) {
     // x, y, z, dönüşX, dönüşY, dönüşZ, hız, yaya mı
     o.d = m.d.map(v => Math.round(sayi(v, -1e7, 1e7) * 1000) / 1000);
+    const a = aktif.get(o.k); if (a) a.t = Date.now();
   } else if (m.t === 'g') {
     o.g = gorunum(m.g);
     const set = odalar.get(o.oda);
@@ -327,6 +379,8 @@ async function api(req, res, yol, ip) {
   if (!m || typeof m !== 'object') return cevap(res, 400, { hata: 'Bozuk istek' });
   const g = await girisFn(m.ad, m.key, ip);
   if (g.hata) return cevap(res, /yanıt vermiyor|Çok fazla|bekle/.test(g.hata) ? 503 : 403, { hata: g.hata });
+  etkinlik(g.k, g.ad, 'oyun');
+  if (g.yeni && !db) bellekGiris.set(g.k, { ad: g.ad, olustu: Date.now() });
   if (yol === '/api/giris') {
     console.log(g.ad + (g.yeni ? ' hesap açtı' : ' giriş yaptı'));
     return cevap(res, 200, { ok: true, ad: g.ad, kayit: await kayitAl(g.k) });
@@ -343,9 +397,137 @@ async function api(req, res, yol, ip) {
   return cevap(res, 200, { ok: true, surum: r.surum });
 }
 
+// ---------- Yönetim paneli: /yonetim  (şifre Render'daki YONETIM_SIFRE ortam değişkeninden) ----------
+const YONETIM_SIFRE = String(process.env.YONETIM_SIFRE || '');
+const ozetB = v => crypto.createHash('sha256').update(String(v)).digest();
+const yoneticiMi = sifre => YONETIM_SIFRE.length >= 8 && typeof sifre === 'string' && crypto.timingSafeEqual(ozetB(sifre), ozetB(YONETIM_SIFRE));
+const sayiAl = v => Number(v) || 0;
+function oyuncuBul(f) { const l = []; for (const set of odalar.values()) for (const p of set) if (f(p)) l.push(p); return l; }
+function disariAt(p, msg) { p.gonder(JSON.stringify({ t: 'hata', msg })); ayril(p); p.kapat(); }
+async function durumTopla() {
+  const simdi = Date.now(), gun = trGun();
+  const son = dk => { let n = 0; for (const a of aktif.values()) if (simdi - a.t < dk * 60000) n++; return n; };
+  const d = {
+    saat: simdi, gun,
+    sunucu: { calisma: Math.round((simdi - BASLANGIC) / 1000), bellek: Math.round(process.memoryUsage().rss / 1048576), veritabani: !!db, node: process.version },
+    online: onlineSayi(), son5: son(5), son60: son(60), tepeBugun: tepe.gun === gun ? tepe.n : 0,
+    odalar: [...odalar].sort((a, b) => a[0] - b[0]).map(([no, set]) => ({
+      oda: no, oyuncular: [...set].map(o => ({ id: o.id, ad: o.ad, sure: Math.round((simdi - (o.giris || simdi)) / 1000),
+        arac: o.g.car, hiz: o.d ? Math.round(Math.abs(o.d[6]) * 3.6) : 0, yaya: !!(o.d && o.d[7]) })) })),
+    sonGorulen: [...aktif.values()].filter(a => simdi - a.t < 3600000).sort((a, b) => b.t - a.t).slice(0, 40)
+      .map(a => ({ ad: a.ad, once: Math.round((simdi - a.t) / 1000), yer: a.yer })),
+    yasaklar: [...yasakli.values()].sort((a, b) => b.tarih - a.tarih)
+  };
+  if (!db) {
+    const zengin = [];
+    for (const [k, v] of bellekKayit) { try { const o = JSON.parse(v.veri); zengin.push({ ad: (hesaplar[k] || bellekGiris.get(k) || { ad: k }).ad, para: sayiAl(o.money), arac: Array.isArray(o.owned) ? o.owned.length : 0, guncel: v.guncel }); } catch (e) {} }
+    const gunler = [];
+    for (let i = 13; i >= 0; i--) {
+      const g = trGun(simdi - i * 86400000), o = bellekOzet.get(g) || { aktif: 0, tepe: 0 };
+      gunler.push({ gun: g, aktif: o.aktif, tepe: o.tepe, yeni: [...bellekGiris.values()].filter(x => trGun(x.olustu) === g).length });
+    }
+    const yeniler = [...bellekGiris.values()].sort((a, b) => b.olustu - a.olustu).slice(0, 10);
+    return Object.assign(d, {
+      hesap: Object.keys(hesaplar).length, kayit: bellekKayit.size,
+      bugunYeni: gunler[13].yeni, haftaYeni: gunler.slice(7).reduce((t, g) => t + g.yeni, 0), haftaAktif: d.son60,
+      bugunAktif: gunler[13].aktif, gunler, zengin: zengin.sort((a, b) => b.para - a.para).slice(0, 10),
+      yeniHesaplar: yeniler, sonKayitlar: [...bellekKayit].sort((a, b) => b[1].guncel - a[1].guncel).slice(0, 10).map(([k, v]) => ({ ad: (bellekGiris.get(k) || { ad: k }).ad, guncel: v.guncel }))
+    });
+  }
+  await hazir();
+  const q = (t, p) => db.query(t, p).then(r => r.rows);
+  const [say, gunler, zengin, yeniler, sonKayitlar] = await Promise.all([
+    q(`SELECT (SELECT count(*) FROM se_hesap) AS hesap, (SELECT count(*) FROM se_kayit) AS kayit,
+              (SELECT count(*) FROM se_hesap WHERE (olustu AT TIME ZONE 'Europe/Istanbul')::date = $1::date) AS bugun_yeni,
+              (SELECT count(*) FROM se_hesap WHERE olustu > now() - interval '7 days') AS hafta_yeni,
+              (SELECT count(*) FROM se_hesap WHERE son_giris > now() - interval '7 days') AS hafta_aktif`, [gun]),
+    q(`SELECT g::date::text AS gun, COALESCE(o.aktif, 0) AS aktif, COALESCE(o.tepe, 0) AS tepe,
+              (SELECT count(*) FROM se_hesap h WHERE (h.olustu AT TIME ZONE 'Europe/Istanbul')::date = g::date) AS yeni
+         FROM generate_series($1::date - 13, $1::date, interval '1 day') AS g
+         LEFT JOIN se_ozet o ON o.gun = g::date ORDER BY g`, [gun]),
+    q(`SELECT h.ad, k.guncel, x.para, x.arac FROM se_kayit k JOIN se_hesap h ON h.k = k.k,
+         LATERAL (SELECT CASE WHEN (k.veri::jsonb->>'money') ~ '^-?[0-9]+([.][0-9]+)?$' THEN (k.veri::jsonb->>'money')::numeric ELSE 0 END AS para,
+                         CASE WHEN jsonb_typeof(k.veri::jsonb->'owned') = 'array' THEN jsonb_array_length(k.veri::jsonb->'owned') ELSE 0 END AS arac) AS x
+         ORDER BY x.para DESC LIMIT 10`),
+    q(`SELECT ad, olustu FROM se_hesap ORDER BY olustu DESC LIMIT 10`),
+    q(`SELECT h.ad, k.guncel FROM se_kayit k JOIN se_hesap h ON h.k = k.k ORDER BY k.guncel DESC LIMIT 10`)
+  ]);
+  const t = v => new Date(v).getTime();
+  const gl = gunler.map(g => ({ gun: g.gun, aktif: sayiAl(g.aktif), tepe: sayiAl(g.tepe), yeni: sayiAl(g.yeni) }));
+  return Object.assign(d, {
+    hesap: sayiAl(say[0].hesap), kayit: sayiAl(say[0].kayit), bugunYeni: sayiAl(say[0].bugun_yeni),
+    haftaYeni: sayiAl(say[0].hafta_yeni), haftaAktif: sayiAl(say[0].hafta_aktif), bugunAktif: gl.length ? gl[gl.length - 1].aktif : 0,
+    gunler: gl, zengin: zengin.map(z => ({ ad: z.ad, para: sayiAl(z.para), arac: sayiAl(z.arac), guncel: t(z.guncel) })),
+    yeniHesaplar: yeniler.map(y => ({ ad: y.ad, olustu: t(y.olustu) })), sonKayitlar: sonKayitlar.map(y => ({ ad: y.ad, guncel: t(y.guncel) }))
+  });
+}
+async function yonetimApi(req, res, yol, ip) {
+  const yanit = (kod, o) => { res.writeHead(kod, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(o)); };
+  if (req.method !== 'POST') return yanit(405, { hata: 'POST kullan' });
+  if (!YONETIM_SIFRE) return yanit(503, { hata: "Render'da YONETIM_SIFRE ortam değişkeni ayarlanmamış" });
+  if (YONETIM_SIFRE.length < 8) return yanit(503, { hata: 'YONETIM_SIFRE en az 8 karakter olmalı' });
+  if (cokDeneme(ip)) return yanit(429, { hata: 'Çok fazla yanlış deneme, 1 dakika bekle' });
+  const metin = await govdeOku(req, 8192);
+  let m; try { m = JSON.parse(metin || '{}'); } catch (e) { return yanit(400, { hata: 'Bozuk istek' }); }
+  if (!yoneticiMi(m && m.sifre)) { hataSay(ip); return yanit(403, { hata: 'Şifre yanlış' }); }
+  if (yol === '/api/yonetim/durum') return yanit(200, await durumTopla());
+  if (yol === '/api/yonetim/at') {
+    const l = oyuncuBul(p => p.id === Number(m.id));
+    for (const p of l) disariAt(p, 'Yönetici tarafından odadan çıkarıldın');
+    if (l.length) console.log('Yönetim: ' + l[0].ad + ' odadan çıkarıldı');
+    return yanit(200, { ok: true, n: l.length });
+  }
+  if (yol === '/api/yonetim/duyuru') {
+    const d = String(m.metin || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 120);
+    if (!d) return yanit(400, { hata: 'Duyuru boş' });
+    let n = 0; for (const set of odalar.values()) { yayin(set, { t: 'uyari', msg: 'Duyuru: ' + d }); n += set.size; }
+    console.log('Yönetim duyurusu (' + n + ' kişi): ' + d);
+    return yanit(200, { ok: true, n });
+  }
+  if (yol === '/api/yonetim/yasakla' || yol === '/api/yonetim/yasak-kaldir') {
+    const ad = String(m.ad || '').trim();
+    if (!AD_KURALI.test(ad)) return yanit(400, { hata: 'Geçersiz oyuncu adı' });
+    const k = ad.toLocaleLowerCase('tr-TR');
+    if (yol === '/api/yonetim/yasak-kaldir') {
+      if (db) { await hazir(); await db.query('DELETE FROM se_yasak WHERE k = $1', [k]); }
+      yasakli.delete(k); console.log('Yönetim: ' + ad + ' yasağı kaldırıldı');
+      return yanit(200, { ok: true });
+    }
+    const sebep = String(m.sebep || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200);
+    let gosterilen = ad;
+    if (db) {
+      await hazir();
+      const h = await db.query('SELECT ad FROM se_hesap WHERE k = $1', [k]); if (h.rows[0]) gosterilen = h.rows[0].ad;
+      await db.query(`INSERT INTO se_yasak (k, ad, sebep) VALUES ($1, $2, $3)
+         ON CONFLICT (k) DO UPDATE SET sebep = EXCLUDED.sebep, tarih = now()`, [k, gosterilen, sebep]);
+    }
+    yasakli.set(k, { ad: gosterilen, sebep, tarih: Date.now() });
+    for (const p of oyuncuBul(p => p.k === k)) disariAt(p, 'Bu hesap kurallara uymadığı için kapatıldı');
+    console.log('Yönetim: ' + gosterilen + ' yasaklandı');
+    return yanit(200, { ok: true });
+  }
+  return yanit(404, { hata: 'Bulunamadı' });
+}
+const YONETIM_HTML = path.join(__dirname, 'yonetim.html');
+
 const server = http.createServer((req, res) => {
   let yol;
   try { yol = decodeURIComponent(req.url.split('?')[0]); } catch (e) { res.writeHead(400); return res.end(); }
+  if (yol === '/yonetim' || yol === '/yonetim/') {
+    return fs.readFile(YONETIM_HTML, (err, veri) => {
+      if (err) { res.writeHead(404); return res.end('yonetim.html bulunamadi'); }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow',
+                           'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer' });
+      res.end(veri);
+    });
+  }
+  if (yol.startsWith('/api/yonetim/')) {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',').pop().trim();
+    return yonetimApi(req, res, yol, ip).catch(e => {
+      console.log('Yönetim hatası:', e && e.message);
+      if (!res.headersSent) { res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ hata: 'Sunucu şu an yanıt vermiyor: ' + (e && e.message) })); }
+    });
+  }
   if (yol.startsWith('/api/')) {
     const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',').pop().trim();
     return api(req, res, yol, ip).catch(e => {
