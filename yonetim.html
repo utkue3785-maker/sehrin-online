@@ -75,6 +75,8 @@ a.oyl:hover{color:var(--gold);border-color:var(--gold)}
 .etiket.on{color:var(--ok);border-color:rgba(62,207,142,.4)}
 .etiket.kirmizi{color:var(--bad);border-color:rgba(255,107,107,.45)}
 .etiket.altin{color:var(--gold);border-color:rgba(233,185,73,.45)}
+.kurucu{display:inline-block;background:#e0151b;color:#fff;font:900 10px system-ui;letter-spacing:.06em;padding:2px 7px;border-radius:6px;vertical-align:2px;margin-left:4px}
+.buyuk{font-size:26px;font-weight:800;font-variant-numeric:tabular-nums}
 .liste{display:flex;flex-direction:column;max-height:300px;overflow:auto}
 .satir{display:flex;align-items:center;gap:8px;padding:6px 2px;border-bottom:1px solid var(--line);font-size:13px}
 .satir:last-child{border-bottom:0}
@@ -114,6 +116,7 @@ footer{max-width:1240px;margin:0 auto;padding:10px 20px 30px;color:var(--mute);f
 .ikili .satir b{font-variant-numeric:tabular-nums}
 .renk{flex:none;width:14px;height:14px;border-radius:4px;border:1px solid rgba(255,255,255,.25)}
 .cipler{display:flex;flex-wrap:wrap;gap:6px}
+.cip b{font-variant-numeric:tabular-nums}
 .cip{background:var(--s1);border:1px solid var(--line);border-radius:20px;padding:4px 10px;font-size:12px}
 details.ham{margin-top:18px}
 details.ham summary{cursor:pointer;color:var(--mute);font-size:13px}
@@ -185,6 +188,19 @@ details.ham pre{background:#070c1a;border:1px solid var(--line);border-radius:10
           <div class="kb"><h2>Yasaklı hesaplar</h2><span class="bos"></span><span class="not">Yasaklı hesap giriş yapamaz</span></div>
           <form class="form" id="yform"><input type="text" id="yad" maxlength="16" placeholder="Oyuncu adı" required style="flex:.8"><input type="text" id="ysebep" maxlength="200" placeholder="Sebep (isteğe bağlı)"><button class="btn tehlike" type="submit">Yasakla</button></form>
           <div class="liste" id="yasaklar" style="margin-top:10px"></div>
+        </div>
+      </section>
+      <section class="iki">
+        <div class="kart">
+          <div class="kb"><h2>Zorunlu güncelleme</h2><span class="bos"></span><span class="etiket" id="minDurum">—</span></div>
+          <p class="not" style="margin:0 0 10px">Buraya yazdığın sürümden <b>eski</b> oyunlar giriş yapamaz, “Güncelleme var!” ekranı görür. Yeni sürüm Google Play'de <b>yayına girdikten sonra</b> ayarla, yoksa kimse oynayamaz.</p>
+          <form class="form" id="minForm"><input type="text" id="minSurum" maxlength="12" placeholder="örn. 6.7" style="max-width:160px"><button class="btn" type="submit">Kaydet</button><button class="btn ince" type="button" id="minKapat">Kapat</button></form>
+        </div>
+        <div class="kart">
+          <div class="kb"><h2>Oyun sürümleri</h2><span class="bos"></span><span class="not">son 24 saatte oynayanlar</span></div>
+          <div class="cipler" id="surumler"></div>
+          <div class="kb" style="margin:16px 0 6px"><h2>KURUCU ünvanı</h2></div>
+          <div class="satir"><span class="ad" id="kurucuAd">—</span><span class="z">Oyuncu detayından verilir</span></div>
         </div>
       </section>
     </div>
@@ -351,7 +367,7 @@ function ciz(d) {
     kpi('Toplam hesap', sayi(d.hesap), sayi(d.kayit) + ' buluta kayıtlı oyun') +
     kpi('Bugün yeni', sayi(d.bugunYeni), 'son 7 günde ' + sayi(d.haftaYeni) + ' yeni hesap');
   if (sekme === 'genel') grafikCiz();
-  odalarCiz(); listeler();
+  odalarCiz(); listeler(); ayarCiz();
 }
 
 const MET = { aktif: 'Oynayan', tepe: 'Zirve online', yeni: 'Yeni hesap' };
@@ -435,6 +451,26 @@ function listeler() {
     '</span><span class="z">' + once(b.tarih) + '</span><button class="btn ince kucuk" data-kaldir="' + esc(b.ad) + '">Kaldır</button></div>').join('')
     : '<div class="not">Yasaklı hesap yok.</div>';
 }
+
+// ---------- Ayarlar ----------
+function ayarCiz() {
+  const A = son.ayar || {}, S = son.surumler || {};
+  $('minDurum').textContent = A.min_surum ? 'Açık · ' + A.min_surum + ' ve üstü' : 'Kapalı';
+  $('minDurum').className = 'etiket' + (A.min_surum ? ' kirmizi' : '');
+  if (document.activeElement !== $('minSurum') && !$('minSurum').value) $('minSurum').placeholder = A.min_surum ? 'şu an ' + A.min_surum : 'örn. 6.7';
+  const l = Object.entries(S).sort((a, b) => b[1] - a[1]);
+  $('surumler').innerHTML = l.length ? l.map(([v, n]) => '<span class="cip">' + esc(v) + ': <b>' + n + '</b></span>').join('') : '<span class="not">Henüz veri yok</span>';
+  $('kurucuAd').innerHTML = A.kurucu ? oyl(A.kurucu_ad || A.kurucu) + ' <span class="kurucu">KURUCU</span>' : '<span class="z">Kimseye verilmedi</span>';
+}
+$('minForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const v = $('minSurum').value.trim(); if (!v) return;
+  if (!confirm(v + ' sürümünden eski oyunlar giriş yapamayacak. Yeni sürüm Google Play\'de yayında mı?')) return;
+  try { await istek('ayar', { min_surum: v }); $('minSurum').value = ''; toast('Zorunlu güncelleme açıldı: ' + v); yenile(); } catch (er) { toast(er.message); }
+});
+$('minKapat').onclick = async () => {
+  try { await istek('ayar', { min_surum: '' }); toast('Zorunlu güncelleme kapatıldı'); yenile(); } catch (er) { toast(er.message); }
+};
 
 // ---------- Ortak düğmeler (At / Yasakla / Kaldır / oyuncu adı) ----------
 document.addEventListener('click', async e => {
@@ -547,10 +583,12 @@ function detayCiz(d) {
   let h = '<div class="d-ust"><div><h2>' + esc(d.ad) + '</h2><div class="d-roz">' +
     (d.online ? '<span class="etiket on">● Online · Oda ' + d.online.oda + '</span>' : d.gorulme && d.gorulme.once < 300 ? '<span class="etiket on">● Oyunda (tek başına)</span>' : '<span class="etiket">Şu an oyunda değil</span>') +
     (d.yasak ? '<span class="etiket kirmizi">Yasaklı' + (d.yasak.sebep ? ' · ' + esc(d.yasak.sebep) : '') + '</span>' : '') +
-    '<span class="etiket altin">' + esc(rutbe(k.earn)) + '</span></div></div><span class="bos"></span><button class="btn ince kucuk" data-kapat="1">✕ Kapat</button></div>';
+    '<span class="etiket altin">' + esc(rutbe(k.earn)) + '</span>' + (d.kurucu ? '<span class="kurucu">KURUCU</span>' : '') +
+    (d.oyunSurum ? '<span class="etiket">v' + esc(d.oyunSurum) + '</span>' : '') + '</div></div><span class="bos"></span><button class="btn ince kucuk" data-kapat="1">✕ Kapat</button></div>';
   h += '<div class="d-btn">' + (d.online ? '<button class="btn ince kucuk" data-at="' + d.online.id + '" data-ad="' + esc(d.ad) + '">Odadan at</button>' : '') +
     (d.yasak ? '<button class="btn ince kucuk" data-kaldir="' + esc(d.ad) + '">Yasağı kaldır</button>' : '<button class="btn tehlike kucuk" data-yasak="' + esc(d.ad) + '">Yasakla</button>') +
-    '<button class="btn ince kucuk" id="dSohbet" type="button">Tüm sohbetini gör</button></div>';
+    '<button class="btn ince kucuk" id="dSohbet" type="button">Tüm sohbetini gör</button>' +
+    '<button class="btn ince kucuk" id="dKurucu" type="button">' + (d.kurucu ? 'KURUCU ünvanını kaldır' : '👑 KURUCU yap') + '</button></div>';
   if (d.online) h += '<div class="d-simdi">Şu an <b>Oda ' + d.online.oda + '</b>’da · ' + (d.online.yaya ? '🚶 yaya' : '🚗 ' + esc(ARACLAR[d.online.arac] || 'Araç ' + d.online.arac) + ' · ' + d.online.hiz + ' km/h') + ' · ' + sure(d.online.sure) + ' odada</div>';
   if (!d.kayit) h += '<div class="bos-durum" style="margin-bottom:12px">Bu oyuncunun buluta kayıtlı oyunu yok (giriş yapmış ama hiç kayıt almamış).</div>';
   const deger = owned.reduce((t, i) => t + ((OYUN.araclar[i] || [0, 0])[1] || 0), 0);
@@ -615,6 +653,11 @@ function detayCiz(d) {
     if (yaz === null) return;
     if (yaz.trim() !== d.ad) { toast('Ad eşleşmedi, silinmedi'); return; }
     try { await istek('sil', { ad: d.ad }); toast(d.ad + ' hesabı silindi'); detayKapat(); yenile(); } catch (er) { toast(er.message); }
+  };
+  $('dKurucu').onclick = async () => {
+    const ver = !d.kurucu;
+    if (ver && !confirm(d.ad + ' KURUCU ünvanını alsın mı? (Ünvan tek kişide olur, başkasındaysa ondan alınır)')) return;
+    try { await istek('ayar', { kurucu: ver ? d.ad : '' }); toast(ver ? d.ad + ' artık KURUCU' : 'KURUCU ünvanı kaldırıldı'); detayYukle(d.ad, true); yenile(); } catch (er) { toast(er.message); }
   };
   $('dSohbet').onclick = () => { $('shOda').value = '0'; $('shAra').value = d.ad; detayKapat(); sekmeAc('sohbet'); };
 }

@@ -53,8 +53,10 @@ function hazir() {
      CREATE TABLE IF NOT EXISTS se_sohbet (id bigserial PRIMARY KEY, tarih timestamptz NOT NULL DEFAULT now(),
        oda integer NOT NULL, k text NOT NULL, ad text NOT NULL, metin text NOT NULL);
      CREATE INDEX IF NOT EXISTS se_sohbet_k ON se_sohbet (k, id);
-     CREATE INDEX IF NOT EXISTS se_sohbet_tarih ON se_sohbet (tarih);`
-  ).then(() => db.query('SELECT k, ad, sebep, tarih FROM se_yasak'))
+     CREATE INDEX IF NOT EXISTS se_sohbet_tarih ON se_sohbet (tarih);
+     CREATE TABLE IF NOT EXISTS se_ayar (k text PRIMARY KEY, v text NOT NULL);`
+  ).then(() => db.query('SELECT k, v FROM se_ayar')).then(r => { for (const x of r.rows) ayar[x.k] = x.v; })
+   .then(() => db.query('SELECT k, ad, sebep, tarih FROM se_yasak'))
    .then(r => { yasakli.clear(); for (const x of r.rows) yasakli.set(x.k, { ad: x.ad, sebep: x.sebep, tarih: new Date(x.tarih).getTime() }); })
    .catch(e => { tablolar = null; throw e; });
   return tablolar;
@@ -100,6 +102,27 @@ async function kayitYaz(k, veri, taban, zorla) {
   return { cakisma: await kayitAl(k) };
 }
 
+// ---------- Ayarlar: zorunlu güncelleme ve KURUCU ünvanı ----------
+const ayar = { min_surum: String(process.env.MIN_SURUM || ''), kurucu: String(process.env.KURUCU || '').toLocaleLowerCase('tr-TR') };
+const SURUM_RE = /^\d{1,3}(\.\d{1,3}){0,3}$/;
+function surumKiyas(a, b) {
+  const x = String(a).split('.').map(n => parseInt(n, 10) || 0), y = String(b).split('.').map(n => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d < 0 ? -1 : 1; }
+  return 0;
+}
+const surumAl = v => { const t = String(v || '').trim().split(' ')[0]; return SURUM_RE.test(t) ? t : ''; };
+// En düşük sürüm ayarlıysa: sürüm göndermeyen (6.6 ve öncesi) ya da daha eski oyunlar giremez
+function surumEski(v) { const min = ayar.min_surum; if (!min) return false; const s = surumAl(v); return !s || surumKiyas(s, min) < 0; }
+const GUNCELLE_MSG = "Oyunun yeni sürümü çıktı! Oynamaya devam etmek için Google Play'den güncelle.";
+const rozet = k => (ayar.kurucu && k === ayar.kurucu) ? 'kurucu' : undefined;
+async function ayarYaz(k, v) {
+  ayar[k] = v;
+  if (!db) return;
+  await hazir();
+  if (v) await db.query('INSERT INTO se_ayar (k, v) VALUES ($1, $2) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v', [k, v]);
+  else await db.query('DELETE FROM se_ayar WHERE k = $1', [k]);
+}
+
 // ---------- İstatistik (yönetim paneli için) ----------
 const BASLANGIC = Date.now();
 const trGun = (t) => new Date(t || Date.now()).toLocaleDateString('en-CA', { timeZone: 'Europe/Istanbul' });  // 2026-12-17
@@ -110,11 +133,11 @@ const bellekGiris = new Map();                  // DATABASE_URL yoksa: k -> {ad,
 let tepe = { gun: '', n: 0 };
 const yasakli = new Map();                      // k -> {ad, sebep, tarih}
 const ozetAl = gun => { if (!bellekOzet.has(gun)) bellekOzet.set(gun, { aktif: 0, tepe: 0 }); return bellekOzet.get(gun); };
-function etkinlik(k, ad, yer) {                 // oyuncu görüldü: son görülme + günlük aktif sayısı
+function etkinlik(k, ad, yer, v) {              // oyuncu görüldü: son görülme + günlük aktif sayısı
   if (!k) return;
   const a = aktif.get(k);
-  if (a) { sureEkle(a); a.ad = ad || a.ad; if (yer === 'online' || a.yer !== 'online') a.yer = yer; }
-  else aktif.set(k, { ad, t: Date.now(), yer, bek: 0 });
+  if (a) { sureEkle(a); a.ad = ad || a.ad; if (yer === 'online' || a.yer !== 'online') a.yer = yer; if (v !== undefined) a.v = surumAl(v); }
+  else aktif.set(k, { ad, t: Date.now(), yer, bek: 0, v: surumAl(v) });
   if (aktif.size > 5000) for (const [kk, v] of aktif) if (Date.now() - v.t > 86400000 && !v.bek) aktif.delete(kk);
   const gun = trGun(), anahtar = gun + '|' + k;
   if (bugunSayilan.has(anahtar)) return;
@@ -353,6 +376,7 @@ function mesaj(c, metin) {
   if (!m || typeof m !== 'object') return;
   if (!c.oyuncu) {
     if (m.t !== 'giris' || c.girisde) return;
+    if (surumEski(m.v)) { c.gonder(JSON.stringify({ t: 'hata', msg: GUNCELLE_MSG, guncelle: 1 })); return c.kapat(); }
     c.girisde = true;
     Promise.resolve().then(() => girisFn(m.ad, m.key, c.ip))
       .catch(e => { console.log('Giriş hatası:', e && e.message); return { hata: 'Giriş sunucusu şu an yanıt vermiyor, tekrar dene' }; })
@@ -369,15 +393,15 @@ function girisTamam(c, m, r) {
       p.gonder(JSON.stringify({ t: 'hata', msg: 'Bu hesapla başka yerden girildi' }));
       ayril(p); p.kapat();
     }
-    const o = c.oyuncu = { id: ++sonId, ad: r.ad, k: r.k, g: gorunum(m.g), d: null, gonder: c.gonder, kapat: c.kapat, giris: Date.now() };
+    const o = c.oyuncu = { id: ++sonId, ad: r.ad, k: r.k, g: gorunum(m.g), d: null, gonder: c.gonder, kapat: c.kapat, giris: Date.now(), v: surumAl(m.v) };
     odayaKoy(o);
-    etkinlik(o.k, o.ad, 'online'); tepeIsle();
+    etkinlik(o.k, o.ad, 'online', m.v); tepeIsle();
     const set = odalar.get(o.oda);
     c.gonder(JSON.stringify({
-      t: 'hosgeldin', id: o.id, ad: o.ad, oda: o.oda, slot: o.slot, kap: ODA_KAPASITE, saat: Date.now(),
-      oyuncular: [...set].filter(p => p !== o).map(p => ({ id: p.id, ad: p.ad, g: p.g, d: p.d }))
+      t: 'hosgeldin', id: o.id, ad: o.ad, oda: o.oda, slot: o.slot, kap: ODA_KAPASITE, saat: Date.now(), rz: rozet(o.k),
+      oyuncular: [...set].filter(p => p !== o).map(p => ({ id: p.id, ad: p.ad, g: p.g, d: p.d, rz: rozet(p.k) }))
     }));
-    yayin(set, { t: 'girdi', id: o.id, ad: o.ad, g: o.g }, o);
+    yayin(set, { t: 'girdi', id: o.id, ad: o.ad, g: o.g, rz: rozet(o.k) }, o);
     console.log(o.ad + ' katıldı (Oda ' + o.oda + ': ' + set.size + '/' + ODA_KAPASITE + ')');
   }
 }
@@ -399,7 +423,7 @@ function hareket(c, m) {
     if (simdi - (o.sonSohbet || 0) < 800) { o.gonder(JSON.stringify({ t: 'uyari', msg: 'Çok hızlı yazıyorsun' })); return; }
     o.sonSohbet = simdi;
     const set = odalar.get(o.oda);
-    if (set) yayin(set, { t: 's', id: o.id, ad: o.ad, m: metin });
+    if (set) yayin(set, { t: 's', id: o.id, ad: o.ad, m: metin, rz: rozet(o.k) });
     sohbetKaydet(o, metin);
   }
 }
@@ -420,7 +444,7 @@ const TURLER = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; c
 // ---------- Bulut kayıt API'si (oyun buraya POST eder) ----------
 //   /api/giris   {ad, key}                     -> {ok, ad, kayit:{veri, surum, guncel} | null}
 //   /api/kaydet  {ad, key, veri, surum, zorla} -> {ok, surum}  |  409 {hata:'cakisma', kayit}
-const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'POST, OPTIONS',
+const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
                'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '86400' };
 const KAYIT_SINIR = 250000;                    // bir oyun kaydı en fazla ~250 KB
 const sonKayit = new Map();                    // k -> son kayıt zamanı
@@ -436,21 +460,28 @@ function govdeOku(req, sinir) {
     req.on('error', () => { if (!bitti) { bitti = true; ok(null); } });
   });
 }
-async function api(req, res, yol, ip) {
+async function api(req, res, yol, ip, sorgu) {
   if (req.method === 'OPTIONS') { res.writeHead(204, CORS); return res.end(); }
+  if (req.method === 'GET' && yol === '/api/surum') return cevap(res, 200, { min: ayar.min_surum || null, paket: 'com.uekdesigner.sehrinefsanesi' });
+  if (req.method === 'GET' && yol === '/api/liderlik') {
+    if (cokDeneme(ip)) return cevap(res, 429, { hata: 'Çok sık istek, biraz bekle' });
+    return cevap(res, 200, await liderlik(sorgu.get('tur'), sorgu.get('ad')));
+  }
   if (req.method !== 'POST') return cevap(res, 405, { hata: 'POST kullan' });
   if (yol !== '/api/giris' && yol !== '/api/kaydet') return cevap(res, 404, { hata: 'Bulunamadı' });
   const metin = await govdeOku(req, KAYIT_SINIR * 2 + 4096);
   if (metin === null) return cevap(res, 413, { hata: 'Kayıt çok büyük' });
   let m; try { m = JSON.parse(metin); } catch (e) { return cevap(res, 400, { hata: 'Bozuk istek' }); }
   if (!m || typeof m !== 'object') return cevap(res, 400, { hata: 'Bozuk istek' });
+  // eski sürüm: 6.6 bu cevabı "giriş reddedildi" olarak görür ve mesajı gösterir; 6.7+ güncelleme ekranını açar
+  if (surumEski(m.v)) return cevap(res, m.v ? 426 : 403, { hata: GUNCELLE_MSG, guncelle: 1 });
   const g = await girisFn(m.ad, m.key, ip);
   if (g.hata) return cevap(res, /yanıt vermiyor|Çok fazla|bekle/.test(g.hata) ? 503 : 403, { hata: g.hata });
-  etkinlik(g.k, g.ad, 'oyun');
+  etkinlik(g.k, g.ad, 'oyun', m.v);
   if (g.yeni && !db) bellekGiris.set(g.k, { ad: g.ad, olustu: Date.now() });
   if (yol === '/api/giris') {
     console.log(g.ad + (g.yeni ? ' hesap açtı' : ' giriş yaptı'));
-    return cevap(res, 200, { ok: true, ad: g.ad, kayit: await kayitAl(g.k) });
+    return cevap(res, 200, { ok: true, ad: g.ad, rz: rozet(g.k), kayit: await kayitAl(g.k) });
   }
   const veri = typeof m.veri === 'string' ? m.veri : '';
   let gecerli = veri.length > 1 && veri.length <= KAYIT_SINIR;
@@ -462,6 +493,50 @@ async function api(req, res, yol, ip) {
   const r = await kayitYaz(g.k, veri, Number(m.surum) || 0, m.zorla === true);
   if (r.cakisma) return cevap(res, 409, { hata: 'cakisma', kayit: r.cakisma });
   return cevap(res, 200, { ok: true, surum: r.surum });
+}
+
+// ---------- Liderlik tablosu (bulut kayıtlarından, 60 sn önbellekli) ----------
+const LIDER_BELLEK = { para: 'money', kazanc: 'earn', yol: 'dist', hiz: 'max' };
+const liderOnbellek = new Map();
+const sayiMi = "~ '^[0-9]+([.][0-9]+)?$'";
+async function liderlik(tur, ad) {
+  tur = Object.prototype.hasOwnProperty.call(LIDER_BELLEK, tur) ? tur : 'para';
+  const k = AD_KURALI.test(String(ad || '').trim()) ? String(ad).trim().toLocaleLowerCase('tr-TR') : '';
+  let c = liderOnbellek.get(tur);
+  if (!c || Date.now() - c.t > 60000) {
+    let l;
+    if (db) {
+      await hazir();
+      const r = await db.query(`SELECT h.k, h.ad, x.v FROM se_kayit k JOIN se_hesap h ON h.k = k.k
+         CROSS JOIN LATERAL (SELECT CASE WHEN (k.veri::jsonb->>'${LIDER_BELLEK[tur]}') ${sayiMi}
+           THEN (k.veri::jsonb->>'${LIDER_BELLEK[tur]}')::numeric ELSE 0 END AS v) AS x
+         WHERE x.v > 0 ORDER BY x.v DESC, h.k LIMIT 120`);
+      l = r.rows.map(x => ({ k: x.k, ad: x.ad, v: sayiAl(x.v) }));
+    } else {
+      l = [];
+      for (const [kk, v] of bellekKayit) { try { const o = JSON.parse(v.veri); const d = sayiAl(o[LIDER_BELLEK[tur]]); if (d > 0 && hesaplar[kk]) l.push({ k: kk, ad: hesaplar[kk].ad, v: d }); } catch (e) {} }
+      l.sort((a, b) => b.v - a.v || a.k.localeCompare(b.k));
+    }
+    l = l.filter(x => !yasakli.has(x.k));
+    c = { t: Date.now(), l }; liderOnbellek.set(tur, c);
+  }
+  const liste = c.l.slice(0, 50).map((x, i) => ({ s: i + 1, ad: x.ad, v: Math.round(x.v * 10) / 10, rz: rozet(x.k), ben: !!k && x.k === k || undefined }));
+  let ben = null;
+  if (k) {
+    const i = c.l.findIndex(x => x.k === k);
+    if (i >= 0) ben = { s: i + 1, v: Math.round(c.l[i].v * 10) / 10 };
+    else if (db && !yasakli.has(k)) {
+      const r = await db.query(`SELECT x.v FROM se_kayit k CROSS JOIN LATERAL (SELECT CASE WHEN (k.veri::jsonb->>'${LIDER_BELLEK[tur]}') ${sayiMi}
+         THEN (k.veri::jsonb->>'${LIDER_BELLEK[tur]}')::numeric ELSE 0 END AS v) AS x WHERE k.k = $1`, [k]);
+      if (r.rows[0] && sayiAl(r.rows[0].v) > 0) {
+        const v = sayiAl(r.rows[0].v);
+        const n = await db.query(`SELECT count(*) AS n FROM se_kayit k WHERE (k.veri::jsonb->>'${LIDER_BELLEK[tur]}') ${sayiMi}
+           AND (k.veri::jsonb->>'${LIDER_BELLEK[tur]}')::numeric > $1`, [v]);
+        ben = { s: sayiAl(n.rows[0].n) + 1, v: Math.round(v * 10) / 10 };
+      }
+    }
+  }
+  return { tur, liste, ben, guncel: c.t };
 }
 
 // ---------- Yönetim paneli: /yonetim  (şifre Render'daki YONETIM_SIFRE ortam değişkeninden) ----------
@@ -483,7 +558,9 @@ async function durumTopla() {
         arac: o.g.car, hiz: o.d ? Math.round(Math.abs(o.d[6]) * 3.6) : 0, yaya: !!(o.d && o.d[7]) })) })),
     sonGorulen: [...aktif.values()].filter(a => simdi - a.t < 3600000).sort((a, b) => b.t - a.t).slice(0, 40)
       .map(a => ({ ad: a.ad, once: Math.round((simdi - a.t) / 1000), yer: a.yer })),
-    yasaklar: [...yasakli.values()].sort((a, b) => b.tarih - a.tarih)
+    yasaklar: [...yasakli.values()].sort((a, b) => b.tarih - a.tarih),
+    ayar: { min_surum: ayar.min_surum || '', kurucu: ayar.kurucu || '', kurucu_ad: ayar.kurucu_ad || ayar.kurucu || '' },
+    surumler: (() => { const s = {}; for (const a of aktif.values()) if (simdi - a.t < 86400000) { const v = a.v || 'eski (6.6 ve öncesi)'; s[v] = (s[v] || 0) + 1; } return s; })()
   };
   if (!db) {
     const zengin = [];
@@ -572,6 +649,24 @@ async function yonetimApi(req, res, yol, ip) {
     for (const p of oyuncuBul(p => p.k === k)) disariAt(p, 'Bu hesap kurallara uymadığı için kapatıldı');
     console.log('Yönetim: ' + gosterilen + ' yasaklandı');
     return yanit(200, { ok: true });
+  }
+  if (yol === '/api/yonetim/ayar') {
+    if (m.min_surum !== undefined) {
+      const v = String(m.min_surum || '').trim();
+      if (v && !SURUM_RE.test(v)) return yanit(400, { hata: 'Sürüm 6.7 gibi yazılmalı' });
+      await ayarYaz('min_surum', v);
+      let n = 0;
+      if (v) for (const p of oyuncuBul(p => surumEski(p.v))) { p.gonder(JSON.stringify({ t: 'hata', msg: GUNCELLE_MSG, guncelle: 1 })); ayril(p); p.kapat(); n++; }
+      console.log('Yönetim: en düşük sürüm ' + (v || 'kapalı') + (n ? ' (' + n + ' eski oyuncu çıkarıldı)' : ''));
+    }
+    if (m.kurucu !== undefined) {
+      const ad = String(m.kurucu || '').trim();
+      if (ad && !AD_KURALI.test(ad)) return yanit(400, { hata: 'Geçersiz oyuncu adı' });
+      await ayarYaz('kurucu', ad.toLocaleLowerCase('tr-TR')); await ayarYaz('kurucu_ad', ad);
+      liderOnbellek.clear();
+      console.log('Yönetim: KURUCU ' + (ad || 'kaldırıldı'));
+    }
+    return yanit(200, { ok: true, ayar: { min_surum: ayar.min_surum || '', kurucu: ayar.kurucu || '', kurucu_ad: ayar.kurucu_ad || ayar.kurucu || '' } });
   }
   if (yol === '/api/yonetim/oyuncular') return yanit(200, await oyuncuListe(m));
   if (yol === '/api/yonetim/oyuncu') { const r = await oyuncuDetay(m); return yanit(r.hata ? 404 : 200, r); }
@@ -675,6 +770,8 @@ async function oyuncuDetay(m) {
                    sure: Math.round((Date.now() - (p.giris || Date.now())) / 1000) } : null;
   h.gorulme = a ? { once: Math.round((Date.now() - a.t) / 1000), yer: a.yer } : null;
   h.yasak = yasakli.get(k) || null;
+  h.kurucu = !!ayar.kurucu && ayar.kurucu === k;
+  h.oyunSurum = a && a.v ? a.v : '';
   return h;
 }
 async function sohbetListe(m) {
@@ -717,7 +814,7 @@ const server = http.createServer((req, res) => {
   }
   if (yol.startsWith('/api/')) {
     const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',').pop().trim();
-    return api(req, res, yol, ip).catch(e => {
+    return api(req, res, yol, ip, new URLSearchParams(req.url.split('?')[1] || '')).catch(e => {
       console.log('API hatası:', e && e.message);
       if (!res.headersSent) cevap(res, 503, { hata: 'Sunucu şu an yanıt vermiyor, biraz sonra tekrar dene' });
     });
