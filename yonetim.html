@@ -126,6 +126,7 @@ details.ham pre{background:#070c1a;border:1px solid var(--line);border-radius:10
   .sekmeler{order:3;width:100%}.sekmeler button{flex:1}.d-kpi{grid-template-columns:1fr 1fr}.ikili{grid-template-columns:1fr}#detay .ic{padding:14px}}
 @media (prefers-reduced-motion:reduce){#toast{transition:none}}
 .py-izgara{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;margin-top:10px}.py{border:1px solid rgba(255,255,255,.1);border-radius:14px;overflow:hidden;background:rgba(255,255,255,.03)}.py.gizlendi{opacity:.75;border-color:#a33}.py-foto{aspect-ratio:16/9;background:#0b1020;display:grid;place-items:center;cursor:pointer;color:#9ab}.py-foto img{width:100%;height:100%;object-fit:cover;display:block}.py-bilgi{padding:10px 12px;display:flex;flex-direction:column;gap:5px}.py-yazi{font-size:13px}.py-sik{font-size:12px;color:#ff9b9b}.py-btn{display:flex;gap:6px;margin-top:4px}
+.ek-sat{display:flex;align-items:center;gap:12px;padding:12px 4px;border-bottom:1px solid rgba(255,255,255,.08)}.ek-sat.gizlendi{opacity:.7}.ek-et{flex:none;font-weight:900;padding:7px 9px;border-radius:9px;background:linear-gradient(135deg,#ffcc00,#ff6a00);color:#1d1200;min-width:44px;text-align:center}.ek-bilgi{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
 </style>
 </head>
 <body>
@@ -148,6 +149,7 @@ details.ham pre{background:#070c1a;border:1px solid var(--line);border-radius:10
       <button type="button" data-t="oyuncular">Oyuncular</button>
       <button type="button" data-t="sohbet">Sohbet</button>
       <button type="button" data-t="paylasim">Şehirgram</button>
+      <button type="button" data-t="ekip">Ekipler</button>
     </nav>
     <div class="durum"><i class="nokta" id="nokta"></i><span id="sdurum">Bağlanıyor…</span></div>
     <button class="btn ince kucuk" id="yenile" type="button">Yenile</button>
@@ -256,6 +258,13 @@ details.ham pre{background:#070c1a;border:1px solid var(--line);border-radius:10
         <div id="pyListe" class="py-izgara"></div>
       </div>
     </div>
+    <div id="t-ekip" class="gizli">
+      <div class="kart">
+        <div class="kb"><h2>Ekipler</h2><span class="bos"></span><span class="not" id="ekNot"></span></div>
+        <div class="arac-cubugu"><span class="not">Şikayet edilenler en üstte · 3 şikayet alan ekibin etiketi oyunda kendiliğinden gizlenir · Sil: ekip kapanır, üyeler ekipsiz kalır</span></div>
+        <div id="ekListe"></div>
+      </div>
+    </div>
   </main>
   <footer>UEK Designer · Şehrin Efsanesi</footer>
 </div>
@@ -345,6 +354,7 @@ function yenile() {
   if (sekme === 'oyuncular') oyuncularYukle();
   if (sekme === 'sohbet') sohbetYukle();
   if (sekme === 'paylasim') paylasimYukle();
+  if (sekme === 'ekip') ekipYukle();
   if (acikDetay) detayYukle(acikDetay, true);
 }
 function basla() { clearInterval(zamanlayici); zamanlayici = setInterval(() => { if (!document.hidden) yenile(); }, 10000); }
@@ -356,7 +366,8 @@ $('cikis').onclick = () => cikis('');
 function sekmeAc(t) {
   sekme = t;
   document.querySelectorAll('#sekmeler button').forEach(b => b.classList.toggle('on', b.dataset.t === t));
-  ['genel', 'oyuncular', 'sohbet', 'paylasim'].forEach(x => $('t-' + x).classList.toggle('gizli', x !== t));
+  ['genel', 'oyuncular', 'sohbet', 'paylasim', 'ekip'].forEach(x => $('t-' + x).classList.toggle('gizli', x !== t));
+  if (t === 'ekip') ekipYukle();
   if (t === 'oyuncular') oyuncularYukle();
   if (t === 'sohbet') sohbetYukle();
   if (t === 'paylasim') paylasimYukle();
@@ -571,6 +582,28 @@ function sohbetYukle() {
 // ---------- Şehirgram ----------
 const pyFoto = new Map();
 $('pyFiltre').onchange = paylasimYukle;
+function ekipYukle() {
+  tekSefer('ekip', async () => {
+    let d;
+    try { d = await istek('ekipler', {}); }
+    catch (e) { $('ekListe').innerHTML = '<div class="bos-durum">' + esc(e.message) + '</div>'; return; }
+    $('ekNot').textContent = 'Toplam ' + sayi(d.l.length) + ' ekip';
+    $('ekListe').innerHTML = d.l.length ? d.l.map(e => '<div class="ek-sat' + (e.gizli ? ' gizlendi' : '') + '">' +
+      '<span class="ek-et">' + esc(e.etiket) + '</span><div class="ek-bilgi"><b>' + esc(e.ad) + '</b><span class="not">#' + e.id + ' · kurucu ' + esc(e.kurucu) + ' · ' + e.uye + ' üye' + (e.tarih ? ' · ' + tarih(e.tarih) : '') + '</span>' +
+      (e.sikayet ? '<span class="py-sik">🚩 ' + e.sikayet + ' şikayet</span>' : '') + (e.gizli ? '<span class="py-sik">🙈 Etiketi gizli (oyuncular görmüyor)</span>' : '') + '</div>' +
+      '<div class="py-btn">' + (e.gizli ? '<button class="btn ince kucuk" data-ek="ac" data-id="' + e.id + '">Yeniden aç</button>' : '<button class="btn ince kucuk" data-ek="gizle" data-id="' + e.id + '">Gizle</button>') +
+      '<button class="btn kucuk tehlike" data-ek="sil" data-id="' + e.id + '">Sil</button></div></div>').join('')
+      : '<div class="bos-durum">Henüz ekip yok.</div>';
+  });
+}
+$('ekListe').addEventListener('click', async e => {
+  const b = e.target.closest('[data-ek]'); if (!b) return;
+  const id = Number(b.dataset.id), islem = b.dataset.ek;
+  if (islem === 'sil' && !confirm('#' + id + ' numaralı ekip kapatılsın mı? Üyeler ekipsiz kalır.')) return;
+  b.disabled = true;
+  try { await istek('ekip', { id, islem }); toast(({ sil: 'Ekip silindi', gizle: 'Etiket gizlendi', ac: 'Yeniden açıldı' })[islem]); ekipYukle(); }
+  catch (x) { toast(x.message); b.disabled = false; }
+});
 function paylasimYukle() {
   tekSefer('paylasim', async () => {
     let d;

@@ -71,7 +71,11 @@ function hazir() {
        tarih timestamptz NOT NULL DEFAULT now());
      CREATE INDEX IF NOT EXISTS se_ekip_uye_e ON se_ekip_uye (e, tarih);
      CREATE TABLE IF NOT EXISTS se_ekip_davet (e bigint NOT NULL REFERENCES se_ekip(id) ON DELETE CASCADE, k text NOT NULL REFERENCES se_hesap(k) ON DELETE CASCADE,
-       kimden text NOT NULL, tarih timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (e, k));`
+       kimden text NOT NULL, tarih timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (e, k));
+     ALTER TABLE se_ekip ADD COLUMN IF NOT EXISTS sikayet integer NOT NULL DEFAULT 0;
+     ALTER TABLE se_ekip ADD COLUMN IF NOT EXISTS gizli boolean NOT NULL DEFAULT false;
+     CREATE TABLE IF NOT EXISTS se_ekip_sikayet (e bigint NOT NULL REFERENCES se_ekip(id) ON DELETE CASCADE, k text NOT NULL,
+       tarih timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (e, k));`
   ).then(() => db.query('SELECT k, v FROM se_ayar')).then(r => { for (const x of r.rows) ayar[x.k] = x.v; })
    .then(() => db.query('SELECT k, ad, sebep, tarih FROM se_yasak'))
    .then(r => { yasakli.clear(); for (const x of r.rows) yasakli.set(x.k, { ad: x.ad, sebep: x.sebep, tarih: new Date(x.tarih).getTime() }); })
@@ -408,7 +412,7 @@ function mesaj(c, metin) {
     Promise.resolve().then(() => girisFn(m.ad, m.key, c.ip))
       .then(async r => {
         if (r && !r.hata) {
-          try { const e = await ekipBul(r.k); ekipOnb.set(r.k, e ? { id: e.id, et: e.etiket } : null); } catch (x) {}
+          try { const e = await ekipBul(r.k); ekipOnb.set(r.k, e ? { id: e.id, et: e.gizli ? '' : e.etiket } : null); } catch (x) {}
           if (m.yanina) try { r.tercih = await yaninaOda(r.k, m.yanina); } catch (x) {}
         }
         return r;
@@ -960,6 +964,39 @@ async function yonetimApi(req, res, yol, ip) {
     if (n) console.log('Yönetim: Şehirgram #' + id + ' ' + ({ sil: 'silindi', gizle: 'gizlendi', ac: 'yeniden açıldı' })[islem]);
     return yanit(n ? 200 : 404, n ? { ok: true } : { hata: 'Paylaşım bulunamadı' });
   }
+  if (yol === '/api/yonetim/ekipler') {
+    let l = [];
+    if (db) {
+      await hazir();
+      l = (await db.query(`SELECT e.id, e.ad, e.etiket, e.sikayet, e.gizli, e.tarih, h.ad AS kurucu,
+          (SELECT count(*) FROM se_ekip_uye u WHERE u.e = e.id) AS uye FROM se_ekip e LEFT JOIN se_hesap h ON h.k = e.kurucu
+        ORDER BY e.sikayet DESC, e.id DESC LIMIT 300`)).rows
+        .map(x => ({ id: sayiAl(x.id), ad: x.ad, etiket: x.etiket, sikayet: x.sikayet, gizli: x.gizli, tarih: zaman(x.tarih), kurucu: x.kurucu || '-', uye: sayiAl(x.uye) }));
+    } else l = [...bellekEkip.values()].map(x => ({ id: x.id, ad: x.ad, etiket: x.etiket, sikayet: x.sikayet || 0, gizli: !!x.gizli, tarih: 0, kurucu: x.kurucu, uye: x.uyeler.size }));
+    return yanit(200, { l });
+  }
+  if (yol === '/api/yonetim/ekip') {               // {id, islem: 'sil' | 'gizle' | 'ac'}
+    const id = Math.max(0, Math.floor(Number(m.id) || 0)), islem = String(m.islem || '');
+    if (!id || !['sil', 'gizle', 'ac'].includes(islem)) return yanit(400, { hata: 'Bozuk istek' });
+    const u = (await ekipUyeler(id)).map(x => x.k);
+    let n = 0, ad = '';
+    if (db) {
+      await hazir();
+      const r = islem === 'sil' ? await db.query('DELETE FROM se_ekip WHERE id = $1 RETURNING ad', [id])
+        : await db.query('UPDATE se_ekip SET gizli = $2' + (islem === 'ac' ? ', sikayet = 0' : '') + ' WHERE id = $1 RETURNING ad', [id, islem === 'gizle']);
+      n = r.rowCount; ad = r.rows[0] ? r.rows[0].ad : '';
+      if (islem === 'ac') await db.query('DELETE FROM se_ekip_sikayet WHERE e = $1', [id]);
+    } else {
+      const x = bellekEkip.get(id);
+      if (x) { n = 1; ad = x.ad; if (islem === 'sil') bellekEkip.delete(id); else { x.gizli = islem === 'gizle'; if (islem === 'ac') { x.sikayet = 0; x.sikayetci = new Set(); } } }
+    }
+    if (n) {
+      if (islem === 'sil') for (const k of u) haberVer(k, '🛡 Ekibin kurallara uymadığı için kapatıldı');
+      await ekipYenile(u);
+      console.log('Yönetim: ekip #' + id + ' (' + ad + ') ' + ({ sil: 'silindi', gizle: 'gizlendi', ac: 'yeniden açıldı' })[islem]);
+    }
+    return yanit(n ? 200 : 404, n ? { ok: true } : { hata: 'Ekip bulunamadı' });
+  }
   if (yol === '/api/yonetim/sil') {                 // hesap silme isteği (gizlilik sayfasındaki 30 gün sözü için)
     const k = String(m.ad || '').trim().toLocaleLowerCase('tr-TR');
     if (!AD_KURALI.test(k)) return yanit(400, { hata: 'Geçersiz oyuncu adı' });
@@ -979,6 +1016,7 @@ async function hesapSilTam(k, kim) {
     await db.query('DELETE FROM se_yasak WHERE k = $1', [k]);
     await db.query('WITH d AS (DELETE FROM se_begeni WHERE k = $1 RETURNING p) UPDATE se_paylasim SET begeni = GREATEST(0, begeni - 1) WHERE id IN (SELECT p FROM d)', [k]);
     await db.query('DELETE FROM se_psikayet WHERE k = $1', [k]);
+    await db.query('DELETE FROM se_ekip_sikayet WHERE k = $1', [k]);
     n = (await db.query('DELETE FROM se_hesap WHERE k = $1 RETURNING k', [k])).rowCount;   // bulut kaydı, paylaşımlar, arkadaşlar, ekip üyeliği ve davetler de birlikte silinir
   } else {
     if (hesaplar[k]) { delete hesaplar[k]; kaydet(); n = 1; }
@@ -1040,8 +1078,8 @@ async function arkListe(k) {
 async function ekipBul(k) {
   if (db) {
     await hazir();
-    const r = await db.query('SELECT e.id, e.ad, e.etiket, e.kurucu FROM se_ekip_uye u JOIN se_ekip e ON e.id = u.e WHERE u.k = $1', [k]);
-    return r.rows[0] ? { id: sayiAl(r.rows[0].id), ad: r.rows[0].ad, etiket: r.rows[0].etiket, kurucu: r.rows[0].kurucu } : null;
+    const r = await db.query('SELECT e.id, e.ad, e.etiket, e.kurucu, e.gizli FROM se_ekip_uye u JOIN se_ekip e ON e.id = u.e WHERE u.k = $1', [k]);
+    return r.rows[0] ? { id: sayiAl(r.rows[0].id), ad: r.rows[0].ad, etiket: r.rows[0].etiket, kurucu: r.rows[0].kurucu, gizli: !!r.rows[0].gizli } : null;
   }
   for (const e of bellekEkip.values()) if (e.uyeler.has(k)) return e;
   return null;
@@ -1069,8 +1107,8 @@ async function ekipYenile(kler) {
   for (const k of kler) {
     const ps = oyuncuBul(p => p.k === k); if (!ps.length) continue;
     let e = null; try { e = await ekipBul(k); } catch (x) {}
-    ekipOnb.set(k, e ? { id: e.id, et: e.etiket } : null);
-    for (const p of ps) { p.ek = e ? e.etiket : ''; const set = odalar.get(p.oda); if (set) yayin(set, { t: 'ek', id: p.id, ek: p.ek }); }
+    ekipOnb.set(k, e ? { id: e.id, et: e.gizli ? '' : e.etiket } : null);
+    for (const p of ps) { p.ek = e && !e.gizli ? e.etiket : ''; const set = odalar.get(p.oda); if (set) yayin(set, { t: 'ek', id: p.id, ek: p.ek }); }
   }
 }
 // ekipten çık: kurucu çıkarsa en eski üye kurucu olur, kimse kalmazsa ekip kapanır
@@ -1163,11 +1201,33 @@ async function sosyal2(req, res, yol, ip) {
 
   // ---- ekip
   const e = await ekipBul(g.k);
+  if (islem === 'bildir') {                  // başka bir oyuncunun ekip adını / etiketini bildir
+    if (!AD_KURALI.test(hk)) return cevap(res, 400, { hata: 'Geçersiz oyuncu adı' });
+    const e2 = await ekipBul(hk);
+    if (!e2) return cevap(res, 404, { hata: 'Bu oyuncu bir ekipte değil' });
+    if (e && e.id === e2.id) return cevap(res, 400, { hata: 'Kendi ekibini bildiremezsin' });
+    const kurucu = rozet(g.k) === 'kurucu';
+    let gizlendi = false;
+    if (db) {
+      await hazir();
+      const ek = await db.query('INSERT INTO se_ekip_sikayet (e, k) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING e', [e2.id, g.k]);
+      if (!ek.rows.length) return cevap(res, 200, { ok: true, zaten: true });
+      const r = await db.query(`UPDATE se_ekip SET sikayet = sikayet + 1, gizli = gizli OR $2::boolean OR sikayet + 1 >= ${SOSYAL_GIZLE} WHERE id = $1 RETURNING gizli`, [e2.id, kurucu]);
+      gizlendi = !!(r.rows[0] && r.rows[0].gizli);
+    } else {
+      const x = bellekEkip.get(e2.id); if (!x) return cevap(res, 404, { hata: 'Ekip bulunamadı' });
+      x.sikayetci = x.sikayetci || new Set(); if (x.sikayetci.has(g.k)) return cevap(res, 200, { ok: true, zaten: true });
+      x.sikayetci.add(g.k); x.sikayet = (x.sikayet || 0) + 1; if (kurucu || x.sikayet >= SOSYAL_GIZLE) x.gizli = true; gizlendi = !!x.gizli;
+    }
+    console.log('Ekip şikayeti: [' + e2.etiket + '] ' + e2.ad + ' · şikayet eden ' + g.ad + (gizlendi ? ' · ETİKET GİZLENDİ' : ''));
+    if (gizlendi) await ekipYenile((await ekipUyeler(e2.id)).map(x => x.k));
+    return cevap(res, 200, { ok: true, gizlendi });
+  }
   if (islem === 'bilgi') {
     let ekip = null;
     if (e) {
       const u = await ekipUyeler(e.id);
-      ekip = { id: e.id, ad: e.ad, etiket: e.etiket, kurucu: e.kurucu === g.k, kap: EKIP_SINIR,
+      ekip = { id: e.id, ad: e.ad, etiket: e.etiket, kurucu: e.kurucu === g.k, kap: EKIP_SINIR, gizli: !!e.gizli || undefined,
                uyeler: u.map(x => Object.assign(bilgi(x), { kurucu: x.k === e.kurucu || undefined, ben: x.k === g.k || undefined })) };
     }
     return cevap(res, 200, { ok: true, ekip, davetler: e ? [] : await ekipDavetler(g.k) });
