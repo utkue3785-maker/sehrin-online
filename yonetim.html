@@ -125,6 +125,7 @@ details.ham pre{background:#070c1a;border:1px solid var(--line);border-radius:10
 @media (max-width:700px){header{position:static}.ust{padding:10px 14px;gap:10px}main{padding:14px}.kpi.ana .d{font-size:52px}.mgiz{display:none}
   .sekmeler{order:3;width:100%}.sekmeler button{flex:1}.d-kpi{grid-template-columns:1fr 1fr}.ikili{grid-template-columns:1fr}#detay .ic{padding:14px}}
 @media (prefers-reduced-motion:reduce){#toast{transition:none}}
+.py-izgara{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;margin-top:10px}.py{border:1px solid rgba(255,255,255,.1);border-radius:14px;overflow:hidden;background:rgba(255,255,255,.03)}.py.gizlendi{opacity:.75;border-color:#a33}.py-foto{aspect-ratio:16/9;background:#0b1020;display:grid;place-items:center;cursor:pointer;color:#9ab}.py-foto img{width:100%;height:100%;object-fit:cover;display:block}.py-bilgi{padding:10px 12px;display:flex;flex-direction:column;gap:5px}.py-yazi{font-size:13px}.py-sik{font-size:12px;color:#ff9b9b}.py-btn{display:flex;gap:6px;margin-top:4px}
 </style>
 </head>
 <body>
@@ -146,6 +147,7 @@ details.ham pre{background:#070c1a;border:1px solid var(--line);border-radius:10
       <button type="button" data-t="genel" class="on">Genel</button>
       <button type="button" data-t="oyuncular">Oyuncular</button>
       <button type="button" data-t="sohbet">Sohbet</button>
+      <button type="button" data-t="paylasim">Şehirgram</button>
     </nav>
     <div class="durum"><i class="nokta" id="nokta"></i><span id="sdurum">Bağlanıyor…</span></div>
     <button class="btn ince kucuk" id="yenile" type="button">Yenile</button>
@@ -242,6 +244,18 @@ details.ham pre{background:#070c1a;border:1px solid var(--line);border-radius:10
         <div id="shListe"></div>
       </div>
     </div>
+
+    <!-- ŞEHİRGRAM -->
+    <div id="t-paylasim" class="gizli">
+      <div class="kart">
+        <div class="kb"><h2>Şehirgram paylaşımları</h2><span class="bos"></span><span class="not" id="pyNot"></span></div>
+        <div class="arac-cubugu">
+          <select id="pyFiltre"><option value="sikayet">Şikayet edilenler</option><option value="gizli">Gizlenenler</option><option value="">Hepsi</option></select>
+          <span class="not">3 şikayet alan paylaşım kendiliğinden gizlenir · fotoğrafı görmek için karta dokun</span>
+        </div>
+        <div id="pyListe" class="py-izgara"></div>
+      </div>
+    </div>
   </main>
   <footer>UEK Designer · Şehrin Efsanesi</footer>
 </div>
@@ -330,6 +344,7 @@ function yenile() {
   });
   if (sekme === 'oyuncular') oyuncularYukle();
   if (sekme === 'sohbet') sohbetYukle();
+  if (sekme === 'paylasim') paylasimYukle();
   if (acikDetay) detayYukle(acikDetay, true);
 }
 function basla() { clearInterval(zamanlayici); zamanlayici = setInterval(() => { if (!document.hidden) yenile(); }, 10000); }
@@ -341,9 +356,10 @@ $('cikis').onclick = () => cikis('');
 function sekmeAc(t) {
   sekme = t;
   document.querySelectorAll('#sekmeler button').forEach(b => b.classList.toggle('on', b.dataset.t === t));
-  ['genel', 'oyuncular', 'sohbet'].forEach(x => $('t-' + x).classList.toggle('gizli', x !== t));
+  ['genel', 'oyuncular', 'sohbet', 'paylasim'].forEach(x => $('t-' + x).classList.toggle('gizli', x !== t));
   if (t === 'oyuncular') oyuncularYukle();
   if (t === 'sohbet') sohbetYukle();
+  if (t === 'paylasim') paylasimYukle();
   if (t === 'genel' && son) grafikCiz();
   window.scrollTo(0, 0);
 }
@@ -547,10 +563,47 @@ function sohbetYukle() {
     $('shOda').value = sec;
     $('shNot').textContent = 'Son ' + d.mesajlar.length + ' mesaj · mesajlar ' + d.gun + ' gün saklanır';
     $('shListe').innerHTML = d.mesajlar.length ? d.mesajlar.map(m => '<div class="msj"><span class="z" title="' + tamTarih(m.tarih) + '">' + tarih(m.tarih) +
-      '</span><span><span class="etiket">Oda ' + m.oda + '</span> ' + oyl(m.ad) + '</span><span class="m">' + esc(m.metin) + '</span></div>').join('')
+      '</span><span><span class="etiket">' + (m.oda ? 'Oda ' + m.oda : '🔒 Özel') + '</span> ' + oyl(m.ad) + '</span><span class="m">' + esc(m.metin) + '</span></div>').join('')
       : '<div class="bos-durum">' + ($('shAra').value.trim() || sec !== '0' ? 'Bu filtreyle mesaj yok.' : 'Henüz sohbet mesajı yok. Mesajlar bu güncellemeden sonra kaydedilmeye başladı.') + '</div>';
   });
 }
+
+// ---------- Şehirgram ----------
+const pyFoto = new Map();
+$('pyFiltre').onchange = paylasimYukle;
+function paylasimYukle() {
+  tekSefer('paylasim', async () => {
+    let d;
+    try { d = await istek('paylasimlar', { filtre: $('pyFiltre').value }); }
+    catch (e) { $('pyListe').innerHTML = '<div class="bos-durum">' + esc(e.message) + '</div>'; return; }
+    $('pyNot').textContent = 'Toplam ' + sayi(d.toplam) + ' paylaşım';
+    const acik = new Set([...document.querySelectorAll('#pyListe .py[data-acik]')].map(x => x.dataset.id));
+    $('pyListe').innerHTML = d.l.length ? d.l.map(p => '<div class="py' + (p.gizli ? ' gizlendi' : '') + '" data-id="' + p.id + '">' +
+      '<div class="py-foto" data-foto="' + p.id + '">' + (pyFoto.has(p.id) ? '<img src="' + pyFoto.get(p.id) + '">' : '<span>📷 Fotoğrafı göster</span>') + '</div>' +
+      '<div class="py-bilgi"><b>' + oyl(p.ad) + '</b> <span class="not">#' + p.id + ' · ' + tarih(p.tarih) + ' · ❤ ' + p.begeni + ' · ' + Math.round(p.boyut / 1024) + ' KB</span>' +
+      (p.yazi ? '<div class="py-yazi">' + esc(p.yazi) + '</div>' : '') +
+      (p.sikayet ? '<div class="py-sik">🚩 ' + p.sikayet + ' şikayet' + (p.sebepler ? ' · ' + esc(p.sebepler) : '') + '</div>' : '') +
+      (p.gizli ? '<div class="py-sik">🙈 Gizli (oyuncular görmüyor)</div>' : '') +
+      '<div class="py-btn">' + (p.gizli ? '<button class="btn ince kucuk" data-py="ac" data-id="' + p.id + '">Yeniden aç</button>' : '<button class="btn ince kucuk" data-py="gizle" data-id="' + p.id + '">Gizle</button>') +
+      '<button class="btn kucuk tehlike" data-py="sil" data-id="' + p.id + '">Sil</button></div></div></div>').join('')
+      : '<div class="bos-durum">' + ($('pyFiltre').value === 'sikayet' ? 'Şikayet edilen paylaşım yok 👍' : $('pyFiltre').value === 'gizli' ? 'Gizlenen paylaşım yok.' : 'Henüz paylaşım yok.') + '</div>';
+  });
+}
+$('pyListe').addEventListener('click', async e => {
+  const f = e.target.closest('[data-foto]');
+  if (f && !f.querySelector('img')) {
+    const id = Number(f.dataset.foto); f.innerHTML = '<span>Yükleniyor…</span>';
+    try { const d = await istek('paylasim-foto', { id }); pyFoto.set(id, d.foto); f.innerHTML = '<img src="' + d.foto + '">'; }
+    catch (x) { f.innerHTML = '<span>' + esc(x.message) + '</span>'; }
+    return;
+  }
+  const b = e.target.closest('[data-py]'); if (!b) return;
+  const id = Number(b.dataset.id), islem = b.dataset.py;
+  if (islem === 'sil' && !confirm('#' + id + ' numaralı paylaşım kalıcı olarak silinsin mi?')) return;
+  b.disabled = true;
+  try { await istek('paylasim', { id, islem }); toast(({ sil: 'Silindi', gizle: 'Gizlendi', ac: 'Yeniden açıldı' })[islem]); paylasimYukle(); }
+  catch (x) { toast(x.message); b.disabled = false; }
+});
 
 // ---------- Oyuncu detayı ----------
 let acikDetay = null;

@@ -54,7 +54,14 @@ function hazir() {
        oda integer NOT NULL, k text NOT NULL, ad text NOT NULL, metin text NOT NULL);
      CREATE INDEX IF NOT EXISTS se_sohbet_k ON se_sohbet (k, id);
      CREATE INDEX IF NOT EXISTS se_sohbet_tarih ON se_sohbet (tarih);
-     CREATE TABLE IF NOT EXISTS se_ayar (k text PRIMARY KEY, v text NOT NULL);`
+     CREATE TABLE IF NOT EXISTS se_ayar (k text PRIMARY KEY, v text NOT NULL);
+     CREATE TABLE IF NOT EXISTS se_paylasim (id bigserial PRIMARY KEY, tarih timestamptz NOT NULL DEFAULT now(),
+       k text NOT NULL REFERENCES se_hesap(k) ON DELETE CASCADE, ad text NOT NULL, yazi text NOT NULL DEFAULT '', foto bytea NOT NULL,
+       begeni integer NOT NULL DEFAULT 0, sikayet integer NOT NULL DEFAULT 0, gizli boolean NOT NULL DEFAULT false);
+     CREATE INDEX IF NOT EXISTS se_paylasim_k ON se_paylasim (k, id);
+     CREATE TABLE IF NOT EXISTS se_begeni (p bigint NOT NULL REFERENCES se_paylasim(id) ON DELETE CASCADE, k text NOT NULL, PRIMARY KEY (p, k));
+     CREATE TABLE IF NOT EXISTS se_psikayet (p bigint NOT NULL REFERENCES se_paylasim(id) ON DELETE CASCADE, k text NOT NULL, sebep text,
+       tarih timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (p, k));`
   ).then(() => db.query('SELECT k, v FROM se_ayar')).then(r => { for (const x of r.rows) ayar[x.k] = x.v; })
    .then(() => db.query('SELECT k, ad, sebep, tarih FROM se_yasak'))
    .then(r => { yasakli.clear(); for (const x of r.rows) yasakli.set(x.k, { ad: x.ad, sebep: x.sebep, tarih: new Date(x.tarih).getTime() }); })
@@ -361,6 +368,13 @@ function ayril(o) {
 
 // ---------- Mesajlar ----------
 const sayi = (v, a, b) => (typeof v === 'number' && Number.isFinite(v)) ? Math.max(a, Math.min(b, v)) : 0;
+function karakter(l) {                         // diğerlerinin göreceği karakter: kıyafet renkleri, saç, şapka, gözlük, kadın/erkek
+  if (!l || typeof l !== 'object') return null;
+  const r = {};
+  for (const k of ['sh', 'pa', 'sk', 'hr', 'so', 'hc']) r[k] = sayi(l[k], 0, 0xffffff) | 0;
+  r.hs = sayi(l.hs, 0, 2) | 0; r.hat = sayi(l.hat, 0, 2) | 0; r.gl = sayi(l.gl, 0, 1) | 0; r.cin = sayi(l.cin, 0, 1) | 0;
+  return r;
+}
 function gorunum(g) {                          // diğerlerinin göreceği araç bilgisi
   g = g || {};
   return {
@@ -368,7 +382,8 @@ function gorunum(g) {                          // diğerlerinin göreceği araç
     wing: g.wing ? 1 : 0, stripe: g.stripe ? 1 : 0,
     rim: g.rim === undefined || g.rim === null ? null : sayi(g.rim, 0, 0xffffff) | 0,
     neon: sayi(g.neon, 0, 0xffffff) | 0,
-    plt: String(g.plt || '').slice(0, 9), pls: sayi(g.pls, 0, 2) | 0
+    plt: String(g.plt || '').slice(0, 9), pls: sayi(g.pls, 0, 2) | 0,
+    lk: karakter(g.lk)
   };
 }
 function mesaj(c, metin) {
@@ -425,6 +440,28 @@ function hareket(c, m) {
     const set = odalar.get(o.oda);
     if (set) yayin(set, { t: 's', id: o.id, ad: o.ad, m: metin, rz: rozet(o.k) });
     sohbetKaydet(o, metin);
+  } else if (m.t === 'kimler') {
+    // telefondaki Mesajlar uygulaması: bütün odalardaki çevrimiçi oyuncular
+    const simdi = Date.now();
+    if (simdi - (o.sonKimler || 0) < 1500) return;
+    o.sonKimler = simdi;
+    const l = [];
+    for (const [no, set] of odalar) for (const p of set) if (p !== o && l.length < 300) l.push({ ad: p.ad, oda: no, rz: rozet(p.k) });
+    o.gonder(JSON.stringify({ t: 'kimler', l }));
+  } else if (m.t === 'dm') {
+    // özel mesaj: yalnızca alıcıya iletilir (alıcı hangi odada olursa olsun). Denetim için sohbet kaydına 'özel' olarak düşer.
+    const metin = String(m.m == null ? '' : m.m).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 300);
+    const kime = String(m.kime || '').trim(), no = sayi(m.no, 0, 1e9) | 0;
+    if (!metin || !AD_KURALI.test(kime)) return;
+    const simdi = Date.now();
+    if (simdi - (o.sonDm || 0) < 700) { o.gonder(JSON.stringify({ t: 'uyari', msg: 'Çok hızlı yazıyorsun' })); return; }
+    o.sonDm = simdi;
+    const hk = kime.toLocaleLowerCase('tr-TR'), h = hk === o.k ? null : oyuncuBul(p => p.k === hk)[0];
+    if (!h) { o.gonder(JSON.stringify({ t: 'dmyok', kime, no })); return; }
+    const x = { t: 'dm', ad: o.ad, kime: h.ad, m: metin, z: simdi, rz: rozet(o.k) };
+    h.gonder(JSON.stringify(x));
+    o.gonder(JSON.stringify(Object.assign({}, x, { ben: 1, no })));
+    sohbetKaydet({ oda: 0, k: o.k, ad: o.ad }, '🔒 → ' + h.ad + ': ' + metin);
   }
 }
 
@@ -467,7 +504,9 @@ async function api(req, res, yol, ip, sorgu) {
     if (cokDeneme(ip)) return cevap(res, 429, { hata: 'Çok sık istek, biraz bekle' });
     return cevap(res, 200, await liderlik(sorgu.get('tur'), sorgu.get('ad')));
   }
+  if (req.method === 'GET' && /^\/api\/sosyal\/foto\/\d{1,15}$/.test(yol)) return sosyalFoto(res, Number(yol.split('/').pop()));
   if (req.method !== 'POST') return cevap(res, 405, { hata: 'POST kullan' });
+  if (yol.startsWith('/api/sosyal/')) return sosyal(req, res, yol, ip);
   if (yol !== '/api/giris' && yol !== '/api/kaydet') return cevap(res, 404, { hata: 'Bulunamadı' });
   const metin = await govdeOku(req, KAYIT_SINIR * 2 + 4096);
   if (metin === null) return cevap(res, 413, { hata: 'Kayıt çok büyük' });
@@ -493,6 +532,129 @@ async function api(req, res, yol, ip, sorgu) {
   const r = await kayitYaz(g.k, veri, Number(m.surum) || 0, m.zorla === true);
   if (r.cakisma) return cevap(res, 409, { hata: 'cakisma', kayit: r.cakisma });
   return cevap(res, 200, { ok: true, surum: r.surum });
+}
+
+// ---------- Şehirgram: oyun içi fotoğraf paylaşımı (telefon uygulaması) ----------
+//   GET  /api/sosyal/foto/:id                  -> image/jpeg
+//   POST /api/sosyal/akis     {ad, key, once}   -> {ok, l:[{id,t,ad,yazi,begeni,ben,benim,rz}], devam}
+//   POST /api/sosyal/paylas   {ad, key, foto, yazi} (foto: data:image/jpeg;base64,...)
+//   POST /api/sosyal/begen    {ad, key, id}     -> {ok, ben, begeni}
+//   POST /api/sosyal/sil      {ad, key, id}     (yalnız kendi paylaşımı)
+//   POST /api/sosyal/sikayet  {ad, key, id, sebep}  (3 şikayette otomatik gizlenir, KURUCU şikayeti hemen gizler)
+const FOTO_SINIR = 220000;                     // bir fotoğraf en fazla ~220 KB
+const SOSYAL_GIZLE = 3;
+const bellekPay = []; let bellekPayNo = 0;     // veritabanı yoksa
+const sonPaylasim = new Map(), sonBegeni = new Map();
+function jpegBoyut(b) {                        // JPEG mi ve boyutu ne? (SOF işaretinden)
+  if (!b || b.length < 4 || b[0] !== 0xFF || b[1] !== 0xD8) return null;
+  let i = 2;
+  while (i + 9 < b.length) {
+    if (b[i] !== 0xFF) { i++; continue; }
+    const t = b[i + 1];
+    if (t === 0xD8 || t === 0x01 || t === 0xFF || (t >= 0xD0 && t <= 0xD7)) { i += t === 0xFF ? 1 : 2; continue; }
+    const n = b.readUInt16BE(i + 2);
+    if ((t >= 0xC0 && t <= 0xC3) || (t >= 0xC5 && t <= 0xC7) || (t >= 0xC9 && t <= 0xCB) || (t >= 0xCD && t <= 0xCF)) return { h: b.readUInt16BE(i + 5), w: b.readUInt16BE(i + 7) };
+    i += 2 + n;
+  }
+  return null;
+}
+const yaziTemiz = v => String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+async function sosyalFoto(res, id) {
+  let foto = null;
+  if (db) { await hazir(); const r = await db.query('SELECT foto FROM se_paylasim WHERE id = $1 AND NOT gizli', [id]); if (r.rows[0]) foto = r.rows[0].foto; }
+  else { const p = bellekPay.find(x => x.id === id && !x.gizli); if (p) foto = p.foto; }
+  if (!foto) { res.writeHead(404, CORS); return res.end(); }
+  res.writeHead(200, Object.assign({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=604800', 'Content-Length': foto.length }, CORS));
+  res.end(foto);
+}
+async function sosyal(req, res, yol, ip) {
+  const metin = await govdeOku(req, Math.ceil(FOTO_SINIR * 1.4) + 8192);
+  if (metin === null) return cevap(res, 413, { hata: 'Fotoğraf çok büyük' });
+  let m; try { m = JSON.parse(metin); } catch (e) { return cevap(res, 400, { hata: 'Bozuk istek' }); }
+  if (!m || typeof m !== 'object') return cevap(res, 400, { hata: 'Bozuk istek' });
+  if (surumEski(m.v)) return cevap(res, 426, { hata: GUNCELLE_MSG, guncelle: 1 });
+  const g = await girisFn(m.ad, m.key, ip);
+  if (g.hata) return cevap(res, /yanıt vermiyor|Çok fazla|bekle/.test(g.hata) ? 503 : 403, { hata: g.hata });
+  const id = Math.max(0, Math.floor(Number(m.id) || 0)), simdi = Date.now();
+  if (yol === '/api/sosyal/akis') {
+    const once = Math.max(0, Math.floor(Number(m.once) || 0)), sinir = 12;
+    let l;
+    if (db) {
+      await hazir();
+      const r = await db.query(`SELECT p.id, p.tarih, p.k, p.ad, p.yazi, p.begeni,
+           EXISTS (SELECT 1 FROM se_begeni b WHERE b.p = p.id AND b.k = $1) AS ben
+         FROM se_paylasim p WHERE NOT p.gizli AND ($2::bigint = 0 OR p.id < $2::bigint)
+           AND NOT EXISTS (SELECT 1 FROM se_yasak y WHERE y.k = p.k)
+         ORDER BY p.id DESC LIMIT ${sinir}`, [g.k, once]);
+      l = r.rows.map(x => ({ id: sayiAl(x.id), t: zaman(x.tarih), ad: x.ad, yazi: x.yazi, begeni: x.begeni, ben: !!x.ben, benim: x.k === g.k || undefined, rz: rozet(x.k) }));
+    } else {
+      l = bellekPay.filter(x => !x.gizli && (!once || x.id < once) && !yasakli.has(x.k)).slice(-sinir).reverse()
+        .map(x => ({ id: x.id, t: x.tarih, ad: x.ad, yazi: x.yazi, begeni: x.begenen.size, ben: x.begenen.has(g.k), benim: x.k === g.k || undefined, rz: rozet(x.k) }));
+    }
+    return cevap(res, 200, { ok: true, l, devam: l.length >= sinir });
+  }
+  if (yol === '/api/sosyal/paylas') {
+    const mm = String(m.foto || '').match(/^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/);
+    if (!mm) return cevap(res, 400, { hata: 'Sadece oyun içinde çekilen fotoğraflar paylaşılabilir' });
+    const foto = Buffer.from(mm[1], 'base64'), bo = jpegBoyut(foto);
+    if (foto.length > FOTO_SINIR) return cevap(res, 413, { hata: 'Fotoğraf çok büyük' });
+    if (!bo || bo.w < 64 || bo.h < 36 || bo.w > 1280 || bo.h > 1280) return cevap(res, 400, { hata: 'Geçersiz fotoğraf' });
+    const gecmis = (sonPaylasim.get(g.k) || []).filter(t => simdi - t < 86400000);
+    if (gecmis.length && simdi - gecmis[gecmis.length - 1] < 60000) return cevap(res, 429, { hata: 'Biraz bekle · dakikada bir paylaşabilirsin' });
+    if (gecmis.length >= 20) return cevap(res, 429, { hata: 'Bugünlük paylaşım hakkın doldu (20)' });
+    gecmis.push(simdi); sonPaylasim.set(g.k, gecmis);
+    const yazi = yaziTemiz(m.yazi);
+    let yeni;
+    if (db) { await hazir(); yeni = sayiAl((await db.query('INSERT INTO se_paylasim (k, ad, yazi, foto) VALUES ($1, $2, $3, $4) RETURNING id', [g.k, g.ad, yazi, foto])).rows[0].id); }
+    else { yeni = ++bellekPayNo; bellekPay.push({ id: yeni, tarih: simdi, k: g.k, ad: g.ad, yazi, foto, begenen: new Set(), sikayet: new Map(), gizli: false }); if (bellekPay.length > 300) bellekPay.shift(); }
+    console.log(g.ad + ' Şehirgram\'da paylaştı (#' + yeni + ', ' + Math.round(foto.length / 1024) + ' KB)');
+    return cevap(res, 200, { ok: true, id: yeni });
+  }
+  if (!id) return cevap(res, 400, { hata: 'Bozuk istek' });
+  if (yol === '/api/sosyal/begen') {
+    if (simdi - (sonBegeni.get(g.k) || 0) < 250) return cevap(res, 429, { hata: 'Çok hızlı' });
+    sonBegeni.set(g.k, simdi);
+    if (db) {
+      await hazir();
+      let ben = true;
+      const ek = await db.query('INSERT INTO se_begeni (p, k) SELECT id, $2 FROM se_paylasim WHERE id = $1 AND NOT gizli ON CONFLICT DO NOTHING RETURNING p', [id, g.k]);
+      if (!ek.rowCount) {
+        const sl = await db.query('DELETE FROM se_begeni WHERE p = $1 AND k = $2 RETURNING p', [id, g.k]);
+        if (!sl.rowCount) return cevap(res, 404, { hata: 'Paylaşım bulunamadı' });
+        ben = false;
+      }
+      const r = await db.query('UPDATE se_paylasim SET begeni = (SELECT count(*) FROM se_begeni WHERE p = $1) WHERE id = $1 RETURNING begeni', [id]);
+      return cevap(res, 200, { ok: true, ben, begeni: r.rows[0] ? r.rows[0].begeni : 0 });
+    }
+    const p = bellekPay.find(x => x.id === id && !x.gizli);
+    if (!p) return cevap(res, 404, { hata: 'Paylaşım bulunamadı' });
+    const ben = !p.begenen.has(g.k); if (ben) p.begenen.add(g.k); else p.begenen.delete(g.k);
+    return cevap(res, 200, { ok: true, ben, begeni: p.begenen.size });
+  }
+  if (yol === '/api/sosyal/sil') {
+    let n = 0;
+    if (db) { await hazir(); n = (await db.query('DELETE FROM se_paylasim WHERE id = $1 AND k = $2', [id, g.k])).rowCount; }
+    else { const i = bellekPay.findIndex(x => x.id === id && x.k === g.k); if (i >= 0) { bellekPay.splice(i, 1); n = 1; } }
+    if (n) console.log(g.ad + ' Şehirgram paylaşımını sildi (#' + id + ')');
+    return cevap(res, n ? 200 : 404, n ? { ok: true } : { hata: 'Paylaşım bulunamadı' });
+  }
+  if (yol === '/api/sosyal/sikayet') {
+    const sebep = yaziTemiz(m.sebep).slice(0, 60) || 'Uygunsuz', kurucu = rozet(g.k) === 'kurucu';
+    let gizlendi = false;
+    if (db) {
+      await hazir();
+      const ek = await db.query('INSERT INTO se_psikayet (p, k, sebep) SELECT id, $2, $3 FROM se_paylasim WHERE id = $1 AND k <> $2 ON CONFLICT DO NOTHING RETURNING p', [id, g.k, sebep]);
+      if (ek.rowCount) {
+        const r = await db.query(`UPDATE se_paylasim SET sikayet = sikayet + 1, gizli = gizli OR $2::boolean OR sikayet + 1 >= ${SOSYAL_GIZLE} WHERE id = $1 RETURNING ad, gizli`, [id, kurucu]);
+        if (r.rows[0]) { gizlendi = r.rows[0].gizli; console.log('Şehirgram şikayeti: #' + id + ' (' + r.rows[0].ad + ') · ' + sebep + ' · şikayet eden ' + g.ad + (gizlendi ? ' · GİZLENDİ' : '')); }
+      }
+    } else {
+      const p = bellekPay.find(x => x.id === id);
+      if (p && p.k !== g.k && !p.sikayet.has(g.k)) { p.sikayet.set(g.k, sebep); if (kurucu || p.sikayet.size >= SOSYAL_GIZLE) p.gizli = true; gizlendi = p.gizli; }
+    }
+    return cevap(res, 200, { ok: true, gizlendi });
+  }
+  return cevap(res, 404, { hata: 'Bulunamadı' });
 }
 
 // ---------- Liderlik tablosu (bulut kayıtlarından, 60 sn önbellekli) ----------
@@ -671,6 +833,48 @@ async function yonetimApi(req, res, yol, ip) {
   if (yol === '/api/yonetim/oyuncular') return yanit(200, await oyuncuListe(m));
   if (yol === '/api/yonetim/oyuncu') { const r = await oyuncuDetay(m); return yanit(r.hata ? 404 : 200, r); }
   if (yol === '/api/yonetim/sohbet') return yanit(200, await sohbetListe(m));
+  if (yol === '/api/yonetim/paylasimlar') {
+    const f = m.filtre === 'sikayet' || m.filtre === 'gizli' ? m.filtre : '';
+    let l, n = 0;
+    if (db) {
+      await hazir();
+      const r = await db.query(`SELECT p.id, p.tarih, p.ad, p.yazi, p.begeni, p.sikayet, p.gizli, length(p.foto) AS boyut,
+           (SELECT string_agg(DISTINCT s.sebep, ', ') FROM se_psikayet s WHERE s.p = p.id) AS sebepler
+         FROM se_paylasim p WHERE ($1::text = '' OR ($1::text = 'sikayet' AND p.sikayet > 0) OR ($1::text = 'gizli' AND p.gizli))
+         ORDER BY ${f === 'sikayet' ? 'p.sikayet DESC, ' : ''}p.id DESC LIMIT 120`, [f]);
+      l = r.rows.map(x => ({ id: sayiAl(x.id), tarih: zaman(x.tarih), ad: x.ad, yazi: x.yazi, begeni: x.begeni, sikayet: x.sikayet, gizli: x.gizli, boyut: sayiAl(x.boyut), sebepler: x.sebepler || '' }));
+      n = sayiAl((await db.query('SELECT count(*) AS n FROM se_paylasim')).rows[0].n);
+    } else {
+      l = bellekPay.filter(x => !f || (f === 'sikayet' ? x.sikayet.size > 0 : x.gizli)).slice(-120).reverse()
+        .map(x => ({ id: x.id, tarih: x.tarih, ad: x.ad, yazi: x.yazi, begeni: x.begenen.size, sikayet: x.sikayet.size, gizli: x.gizli, boyut: x.foto.length, sebepler: [...new Set(x.sikayet.values())].join(', ') }));
+      if (f === 'sikayet') l.sort((a, b) => b.sikayet - a.sikayet || b.id - a.id);
+      n = bellekPay.length;
+    }
+    return yanit(200, { l, toplam: n });
+  }
+  if (yol === '/api/yonetim/paylasim-foto') {
+    const id = Math.max(0, Math.floor(Number(m.id) || 0));
+    let foto = null;
+    if (db) { await hazir(); const r = await db.query('SELECT foto FROM se_paylasim WHERE id = $1', [id]); if (r.rows[0]) foto = r.rows[0].foto; }
+    else { const p = bellekPay.find(x => x.id === id); if (p) foto = p.foto; }
+    return foto ? yanit(200, { foto: 'data:image/jpeg;base64,' + foto.toString('base64') }) : yanit(404, { hata: 'Paylaşım bulunamadı' });
+  }
+  if (yol === '/api/yonetim/paylasim') {           // {id, islem: 'sil' | 'gizle' | 'ac'}
+    const id = Math.max(0, Math.floor(Number(m.id) || 0)), islem = String(m.islem || '');
+    if (!['sil', 'gizle', 'ac'].includes(islem)) return yanit(400, { hata: 'Geçersiz işlem' });
+    let n = 0;
+    if (db) {
+      await hazir();
+      n = islem === 'sil' ? (await db.query('DELETE FROM se_paylasim WHERE id = $1', [id])).rowCount
+        : (await db.query('UPDATE se_paylasim SET gizli = $2' + (islem === 'ac' ? ', sikayet = 0' : '') + ' WHERE id = $1', [id, islem === 'gizle'])).rowCount;
+      if (islem === 'ac' && n) await db.query('DELETE FROM se_psikayet WHERE p = $1', [id]);
+    } else {
+      const i = bellekPay.findIndex(x => x.id === id);
+      if (i >= 0) { n = 1; if (islem === 'sil') bellekPay.splice(i, 1); else { bellekPay[i].gizli = islem === 'gizle'; if (islem === 'ac') bellekPay[i].sikayet.clear(); } }
+    }
+    if (n) console.log('Yönetim: Şehirgram #' + id + ' ' + ({ sil: 'silindi', gizle: 'gizlendi', ac: 'yeniden açıldı' })[islem]);
+    return yanit(n ? 200 : 404, n ? { ok: true } : { hata: 'Paylaşım bulunamadı' });
+  }
   if (yol === '/api/yonetim/sil') {                 // hesap silme isteği (gizlilik sayfasındaki 30 gün sözü için)
     const k = String(m.ad || '').trim().toLocaleLowerCase('tr-TR');
     if (!AD_KURALI.test(k)) return yanit(400, { hata: 'Geçersiz oyuncu adı' });
@@ -680,11 +884,15 @@ async function yonetimApi(req, res, yol, ip) {
       await hazir(); await sohbetYaz();
       await db.query('DELETE FROM se_sohbet WHERE k = $1', [k]);
       await db.query('DELETE FROM se_yasak WHERE k = $1', [k]);
+      await db.query('WITH d AS (DELETE FROM se_begeni WHERE k = $1 RETURNING p) UPDATE se_paylasim SET begeni = GREATEST(0, begeni - 1) WHERE id IN (SELECT p FROM d)', [k]);
+      await db.query('DELETE FROM se_psikayet WHERE k = $1', [k]);
       n = (await db.query('DELETE FROM se_hesap WHERE k = $1 RETURNING k', [k])).rowCount;   // bulut kaydı da birlikte silinir
     } else {
       if (hesaplar[k]) { delete hesaplar[k]; kaydet(); n = 1; }
       bellekKayit.delete(k); bellekGiris.delete(k); bellekSure.delete(k);
       for (let i = bellekSohbet.length - 1; i >= 0; i--) if (bellekSohbet[i].k === k) bellekSohbet.splice(i, 1);
+      for (let i = bellekPay.length - 1; i >= 0; i--) if (bellekPay[i].k === k) bellekPay.splice(i, 1);
+      for (const p of bellekPay) { p.begenen.delete(k); p.sikayet.delete(k); }
     }
     for (let i = sohbetKuyruk.length - 1; i >= 0; i--) if (sohbetKuyruk[i].k === k) sohbetKuyruk.splice(i, 1);
     aktif.delete(k); dogrulanmis.delete(k); yasakli.delete(k); sonKayit.delete(k);
