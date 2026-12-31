@@ -61,7 +61,17 @@ function hazir() {
      CREATE INDEX IF NOT EXISTS se_paylasim_k ON se_paylasim (k, id);
      CREATE TABLE IF NOT EXISTS se_begeni (p bigint NOT NULL REFERENCES se_paylasim(id) ON DELETE CASCADE, k text NOT NULL, PRIMARY KEY (p, k));
      CREATE TABLE IF NOT EXISTS se_psikayet (p bigint NOT NULL REFERENCES se_paylasim(id) ON DELETE CASCADE, k text NOT NULL, sebep text,
-       tarih timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (p, k));`
+       tarih timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (p, k));
+     CREATE TABLE IF NOT EXISTS se_arkadas (k text NOT NULL REFERENCES se_hesap(k) ON DELETE CASCADE, a text NOT NULL REFERENCES se_hesap(k) ON DELETE CASCADE,
+       durum text NOT NULL, tarih timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (k, a));
+     CREATE INDEX IF NOT EXISTS se_arkadas_a ON se_arkadas (a);
+     CREATE TABLE IF NOT EXISTS se_ekip (id bigserial PRIMARY KEY, ad text NOT NULL, ak text NOT NULL UNIQUE, etiket text NOT NULL,
+       kurucu text NOT NULL, tarih timestamptz NOT NULL DEFAULT now());
+     CREATE TABLE IF NOT EXISTS se_ekip_uye (k text PRIMARY KEY REFERENCES se_hesap(k) ON DELETE CASCADE, e bigint NOT NULL REFERENCES se_ekip(id) ON DELETE CASCADE,
+       tarih timestamptz NOT NULL DEFAULT now());
+     CREATE INDEX IF NOT EXISTS se_ekip_uye_e ON se_ekip_uye (e, tarih);
+     CREATE TABLE IF NOT EXISTS se_ekip_davet (e bigint NOT NULL REFERENCES se_ekip(id) ON DELETE CASCADE, k text NOT NULL REFERENCES se_hesap(k) ON DELETE CASCADE,
+       kimden text NOT NULL, tarih timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (e, k));`
   ).then(() => db.query('SELECT k, v FROM se_ayar')).then(r => { for (const x of r.rows) ayar[x.k] = x.v; })
    .then(() => db.query('SELECT k, ad, sebep, tarih FROM se_yasak'))
    .then(r => { yasakli.clear(); for (const x of r.rows) yasakli.set(x.k, { ad: x.ad, sebep: x.sebep, tarih: new Date(x.tarih).getTime() }); })
@@ -341,9 +351,11 @@ async function girisFn(ad, key, ip) {
 // ---------- Odalar ----------
 const odalar = new Map();                      // numara -> Set(oyuncu)
 let sonId = 0;
-function odayaKoy(o) {
-  // Önce yeri olan en kalabalık oda (herkes bir arada olsun), yoksa yeni oda
+function odayaKoy(o, tercih) {
+  // Önce yeri olan en kalabalık oda (herkes bir arada olsun), yoksa yeni oda. Arkadaşının yanına gidiyorsa onun odası.
   let sec = 0;
+  if (tercih && odalar.has(tercih) && odalar.get(tercih).size < ODA_KAPASITE) sec = tercih;
+  else
   for (const [no, set] of odalar)
     if (set.size < ODA_KAPASITE && (!sec || set.size > odalar.get(sec).size)) sec = no;
   if (!sec) {
@@ -394,6 +406,13 @@ function mesaj(c, metin) {
     if (surumEski(m.v)) { c.gonder(JSON.stringify({ t: 'hata', msg: GUNCELLE_MSG, guncelle: 1 })); return c.kapat(); }
     c.girisde = true;
     Promise.resolve().then(() => girisFn(m.ad, m.key, c.ip))
+      .then(async r => {
+        if (r && !r.hata) {
+          try { const e = await ekipBul(r.k); ekipOnb.set(r.k, e ? { id: e.id, et: e.etiket } : null); } catch (x) {}
+          if (m.yanina) try { r.tercih = await yaninaOda(r.k, m.yanina); } catch (x) {}
+        }
+        return r;
+      })
       .catch(e => { console.log('Giriş hatası:', e && e.message); return { hata: 'Giriş sunucusu şu an yanıt vermiyor, tekrar dene' }; })
       .then(r => { c.girisde = false; if (!c.kapandi) girisTamam(c, m, r); });
     return;
@@ -409,14 +428,15 @@ function girisTamam(c, m, r) {
       ayril(p); p.kapat();
     }
     const o = c.oyuncu = { id: ++sonId, ad: r.ad, k: r.k, g: gorunum(m.g), d: null, gonder: c.gonder, kapat: c.kapat, giris: Date.now(), v: surumAl(m.v) };
-    odayaKoy(o);
+    o.ek = (ekipOnb.get(o.k) || {}).et || '';
+    odayaKoy(o, r.tercih);
     etkinlik(o.k, o.ad, 'online', m.v); tepeIsle();
     const set = odalar.get(o.oda);
     c.gonder(JSON.stringify({
-      t: 'hosgeldin', id: o.id, ad: o.ad, oda: o.oda, slot: o.slot, kap: ODA_KAPASITE, saat: Date.now(), rz: rozet(o.k),
-      oyuncular: [...set].filter(p => p !== o).map(p => ({ id: p.id, ad: p.ad, g: p.g, d: p.d, rz: rozet(p.k) }))
+      t: 'hosgeldin', id: o.id, ad: o.ad, oda: o.oda, slot: o.slot, kap: ODA_KAPASITE, saat: Date.now(), rz: rozet(o.k), ek: o.ek,
+      oyuncular: [...set].filter(p => p !== o).map(p => ({ id: p.id, ad: p.ad, g: p.g, d: p.d, rz: rozet(p.k), ek: p.ek || '' }))
     }));
-    yayin(set, { t: 'girdi', id: o.id, ad: o.ad, g: o.g, rz: rozet(o.k) }, o);
+    yayin(set, { t: 'girdi', id: o.id, ad: o.ad, g: o.g, rz: rozet(o.k), ek: o.ek }, o);
     console.log(o.ad + ' katıldı (Oda ' + o.oda + ': ' + set.size + '/' + ODA_KAPASITE + ')');
   }
 }
@@ -462,6 +482,39 @@ function hareket(c, m) {
     h.gonder(JSON.stringify(x));
     o.gonder(JSON.stringify(Object.assign({}, x, { ben: 1, no })));
     sohbetKaydet({ oda: 0, k: o.k, ad: o.ad }, '🔒 → ' + h.ad + ': ' + metin);
+  } else if (m.t === 'yanina') {
+    // arkadaşının / ekip arkadaşının odasına geç
+    const simdi = Date.now();
+    if (simdi - (o.sonYanina || 0) < 2500) { o.gonder(JSON.stringify({ t: 'uyari', msg: 'Biraz bekle' })); return; }
+    o.sonYanina = simdi;
+    const hk = String(m.ad || '').trim().toLocaleLowerCase('tr-TR'), h = hk === o.k ? null : oyuncuBul(p => p.k === hk)[0];
+    if (!h) { o.gonder(JSON.stringify({ t: 'yaninaYok', ad: String(m.ad || '').slice(0, 16), neden: 'cevrimdisi' })); return; }
+    iliski(o.k, hk).then(ok => {
+      const s0 = odalar.get(o.oda); if (!s0 || !s0.has(o)) return;
+      if (!ok) return o.gonder(JSON.stringify({ t: 'yaninaYok', ad: h.ad, neden: 'iliski' }));
+      if (h.oda === o.oda) return o.gonder(JSON.stringify({ t: 'oda', ayni: 1, hedef: h.ad, oda: o.oda }));
+      const s2 = odalar.get(h.oda);
+      if (!s2 || s2.size >= ODA_KAPASITE) return o.gonder(JSON.stringify({ t: 'yaninaYok', ad: h.ad, neden: 'dolu' }));
+      ayril(o);
+      const dolu = new Set([...s2].map(p => p.slot)); let slot = 0; while (dolu.has(slot)) slot++;
+      o.oda = h.oda; o.slot = slot; s2.add(o);
+      o.gonder(JSON.stringify({ t: 'oda', oda: o.oda, slot, kap: ODA_KAPASITE, hedef: h.ad,
+        oyuncular: [...s2].filter(p => p !== o).map(p => ({ id: p.id, ad: p.ad, g: p.g, d: p.d, rz: rozet(p.k), ek: p.ek || '' })) }));
+      yayin(s2, { t: 'girdi', id: o.id, ad: o.ad, g: o.g, rz: rozet(o.k), ek: o.ek || '' }, o);
+      console.log(o.ad + ', ' + h.ad + ' yanına geçti (Oda ' + o.oda + ': ' + s2.size + ')');
+    }).catch(e => console.log('yanina hatası:', e && e.message));
+  } else if (m.t === 'ekips') {
+    // ekip sohbeti: ekibin çevrimiçi bütün üyelerine (hangi odada olurlarsa olsunlar)
+    const metin = String(m.m == null ? '' : m.m).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 120);
+    if (!metin) return;
+    const simdi = Date.now();
+    if (simdi - (o.sonSohbet || 0) < 800) { o.gonder(JSON.stringify({ t: 'uyari', msg: 'Çok hızlı yazıyorsun' })); return; }
+    o.sonSohbet = simdi;
+    const e = ekipOnb.get(o.k);
+    if (!e) { o.gonder(JSON.stringify({ t: 'uyari', msg: 'Bir ekibe üye değilsin' })); return; }
+    const x = JSON.stringify({ t: 'ekips', ad: o.ad, m: metin, z: simdi, rz: rozet(o.k) });
+    for (const p of oyuncuBul(p => (ekipOnb.get(p.k) || {}).id === e.id)) p.gonder(x);
+    sohbetKaydet({ oda: 0, k: o.k, ad: o.ad }, '🛡 [' + e.et + '] ' + metin);
   }
 }
 
@@ -507,6 +560,7 @@ async function api(req, res, yol, ip, sorgu) {
   if (req.method === 'GET' && /^\/api\/sosyal\/foto\/\d{1,15}$/.test(yol)) return sosyalFoto(req, res, Number(yol.split('/').pop()));
   if (req.method !== 'POST') return cevap(res, 405, { hata: 'POST kullan' });
   if (yol.startsWith('/api/sosyal/')) return sosyal(req, res, yol, ip);
+  if (yol === '/api/arkadas' || yol === '/api/ekip' || yol === '/api/hesap-sil') return sosyal2(req, res, yol, ip);
   if (yol !== '/api/giris' && yol !== '/api/kaydet') return cevap(res, 404, { hata: 'Bulunamadı' });
   const metin = await govdeOku(req, KAYIT_SINIR * 2 + 4096);
   if (metin === null) return cevap(res, 413, { hata: 'Kayıt çok büyük' });
@@ -909,30 +963,333 @@ async function yonetimApi(req, res, yol, ip) {
   if (yol === '/api/yonetim/sil') {                 // hesap silme isteği (gizlilik sayfasındaki 30 gün sözü için)
     const k = String(m.ad || '').trim().toLocaleLowerCase('tr-TR');
     if (!AD_KURALI.test(k)) return yanit(400, { hata: 'Geçersiz oyuncu adı' });
-    for (const p of oyuncuBul(p => p.k === k)) disariAt(p, 'Hesabın silindi');
-    let n = 0;
-    if (db) {
-      await hazir(); await sohbetYaz();
-      await db.query('DELETE FROM se_sohbet WHERE k = $1', [k]);
-      await db.query('DELETE FROM se_yasak WHERE k = $1', [k]);
-      await db.query('WITH d AS (DELETE FROM se_begeni WHERE k = $1 RETURNING p) UPDATE se_paylasim SET begeni = GREATEST(0, begeni - 1) WHERE id IN (SELECT p FROM d)', [k]);
-      await db.query('DELETE FROM se_psikayet WHERE k = $1', [k]);
-      n = (await db.query('DELETE FROM se_hesap WHERE k = $1 RETURNING k', [k])).rowCount;   // bulut kaydı da birlikte silinir
-    } else {
-      if (hesaplar[k]) { delete hesaplar[k]; kaydet(); n = 1; }
-      bellekKayit.delete(k); bellekGiris.delete(k); bellekSure.delete(k);
-      for (let i = bellekSohbet.length - 1; i >= 0; i--) if (bellekSohbet[i].k === k) bellekSohbet.splice(i, 1);
-      for (let i = bellekPay.length - 1; i >= 0; i--) if (bellekPay[i].k === k) bellekPay.splice(i, 1);
-      for (const p of bellekPay) { p.begenen.delete(k); p.sikayet.delete(k); }
-    }
-    fotoOnbellek.clear(); fotoOnbellekBayt = 0;
-    for (let i = sohbetKuyruk.length - 1; i >= 0; i--) if (sohbetKuyruk[i].k === k) sohbetKuyruk.splice(i, 1);
-    aktif.delete(k); dogrulanmis.delete(k); yasakli.delete(k); sonKayit.delete(k);
-    console.log('Yönetim: ' + k + ' hesabı silindi');
+    const n = await hesapSilTam(k, 'Yönetim');
     return yanit(n ? 200 : 404, n ? { ok: true } : { hata: 'Bu adla kayıtlı oyuncu yok' });
   }
   return yanit(404, { hata: 'Bulunamadı' });
 }
+// ---------- Hesabı tamamen silme (yönetim paneli + oyuncunun kendisi) ----------
+async function hesapSilTam(k, kim) {
+  for (const p of oyuncuBul(p => p.k === k)) disariAt(p, 'Hesabın silindi');
+  try { await ekipCik(k); } catch (e) { console.log('ekip çıkış hatası:', e && e.message); }
+  let n = 0;
+  if (db) {
+    await hazir(); await sohbetYaz();
+    await db.query('DELETE FROM se_sohbet WHERE k = $1', [k]);
+    await db.query('DELETE FROM se_yasak WHERE k = $1', [k]);
+    await db.query('WITH d AS (DELETE FROM se_begeni WHERE k = $1 RETURNING p) UPDATE se_paylasim SET begeni = GREATEST(0, begeni - 1) WHERE id IN (SELECT p FROM d)', [k]);
+    await db.query('DELETE FROM se_psikayet WHERE k = $1', [k]);
+    n = (await db.query('DELETE FROM se_hesap WHERE k = $1 RETURNING k', [k])).rowCount;   // bulut kaydı, paylaşımlar, arkadaşlar, ekip üyeliği ve davetler de birlikte silinir
+  } else {
+    if (hesaplar[k]) { delete hesaplar[k]; kaydet(); n = 1; }
+    bellekKayit.delete(k); bellekGiris.delete(k); bellekSure.delete(k);
+    for (let i = bellekSohbet.length - 1; i >= 0; i--) if (bellekSohbet[i].k === k) bellekSohbet.splice(i, 1);
+    for (let i = bellekPay.length - 1; i >= 0; i--) if (bellekPay[i].k === k) bellekPay.splice(i, 1);
+    for (const p of bellekPay) { p.begenen.delete(k); p.sikayet.delete(k); }
+    bellekArk.delete(k); for (const m of bellekArk.values()) m.delete(k);
+    for (const e of bellekEkip.values()) e.davet.delete(k);
+  }
+  fotoOnbellek.clear(); fotoOnbellekBayt = 0;
+  for (let i = sohbetKuyruk.length - 1; i >= 0; i--) if (sohbetKuyruk[i].k === k) sohbetKuyruk.splice(i, 1);
+  aktif.delete(k); dogrulanmis.delete(k); yasakli.delete(k); sonKayit.delete(k); ekipOnb.delete(k); sonSosyal2.delete(k);
+  if (n) console.log(kim + ': ' + k + ' hesabı silindi');
+  return n;
+}
+
+// ---------- Arkadaşlar ve ekipler ----------
+//   POST /api/arkadas  {ad, key, islem: 'liste' | 'ekle' | 'kabul' | 'ret' | 'sil', kim}
+//   POST /api/ekip     {ad, key, islem: 'bilgi' | 'kur' | 'davet' | 'kabul' | 'ret' | 'ayril' | 'at' | 'dagit', ...}
+//   POST /api/hesap-sil {ad, key}  -> hesap ve ona bağlı bütün veriler kalıcı olarak silinir
+const ARK_SINIR = 100, EKIP_SINIR = 20;
+const bellekArk = new Map();                   // veritabanı yoksa: k -> Map(a -> 'istek' | 'ok')
+const bellekEkip = new Map(); let bellekEkipNo = 0;   // id -> {id, ad, ak, etiket, kurucu, uyeler: Map(k -> zaman), davet: Map(k -> kimden)}
+const ekipOnb = new Map();                     // çevrimiçi oyuncu k -> {id, et} | null
+const sonSosyal2 = new Map();
+const adBul = async k => { const h = await hesapBul(k); return h ? h.ad : null; };
+function haberVer(k, msg) { for (const p of oyuncuBul(p => p.k === k)) p.gonder(JSON.stringify({ t: 'bildirim', msg })); }
+
+async function arkDurum(k, a) {
+  if (db) { await hazir(); const r = await db.query('SELECT durum FROM se_arkadas WHERE k = $1 AND a = $2', [k, a]); return r.rows[0] ? r.rows[0].durum : null; }
+  const m = bellekArk.get(k); return (m && m.get(a)) || null;
+}
+async function arkYaz(k, a, durum) {
+  if (db) { await hazir(); await db.query('INSERT INTO se_arkadas (k, a, durum) VALUES ($1, $2, $3) ON CONFLICT (k, a) DO UPDATE SET durum = EXCLUDED.durum', [k, a, durum]); return; }
+  if (!bellekArk.has(k)) bellekArk.set(k, new Map()); bellekArk.get(k).set(a, durum);
+}
+async function arkSil(k, a) {
+  if (db) { await hazir(); await db.query('DELETE FROM se_arkadas WHERE (k = $1 AND a = $2) OR (k = $2 AND a = $1)', [k, a]); return; }
+  const m1 = bellekArk.get(k), m2 = bellekArk.get(a); if (m1) m1.delete(a); if (m2) m2.delete(k);
+}
+async function arkListe(k) {
+  const o = { arkadas: [], gelen: [], giden: [] };
+  if (db) {
+    await hazir();
+    const r = await db.query(`SELECT x.k AS k1, x.a AS k2, x.durum, h.ad FROM se_arkadas x
+        JOIN se_hesap h ON h.k = (CASE WHEN x.k = $1 THEN x.a ELSE x.k END)
+      WHERE x.k = $1 OR (x.a = $1 AND x.durum = 'istek') ORDER BY h.k`, [k]);
+    for (const x of r.rows) {
+      if (x.k1 === k) (x.durum === 'ok' ? o.arkadas : o.giden).push({ k: x.k2, ad: x.ad });
+      else o.gelen.push({ k: x.k1, ad: x.ad });
+    }
+    return o;
+  }
+  for (const [a, d] of bellekArk.get(k) || []) { const ad = await adBul(a); if (ad) (d === 'ok' ? o.arkadas : o.giden).push({ k: a, ad }); }
+  for (const [b, m] of bellekArk) if (b !== k && m.get(k) === 'istek') { const ad = await adBul(b); if (ad) o.gelen.push({ k: b, ad }); }
+  return o;
+}
+async function ekipBul(k) {
+  if (db) {
+    await hazir();
+    const r = await db.query('SELECT e.id, e.ad, e.etiket, e.kurucu FROM se_ekip_uye u JOIN se_ekip e ON e.id = u.e WHERE u.k = $1', [k]);
+    return r.rows[0] ? { id: sayiAl(r.rows[0].id), ad: r.rows[0].ad, etiket: r.rows[0].etiket, kurucu: r.rows[0].kurucu } : null;
+  }
+  for (const e of bellekEkip.values()) if (e.uyeler.has(k)) return e;
+  return null;
+}
+async function ekipUyeler(id) {
+  if (db) {
+    await hazir();
+    return (await db.query('SELECT u.k, h.ad FROM se_ekip_uye u JOIN se_hesap h ON h.k = u.k WHERE u.e = $1 ORDER BY u.tarih', [id])).rows;
+  }
+  const e = bellekEkip.get(id); if (!e) return [];
+  const l = []; for (const [k] of [...e.uyeler].sort((a, b) => a[1] - b[1])) { const ad = await adBul(k); if (ad) l.push({ k, ad }); }
+  return l;
+}
+async function ekipDavetler(k) {
+  if (db) {
+    await hazir();
+    return (await db.query('SELECT e.id, e.ad, e.etiket, d.kimden FROM se_ekip_davet d JOIN se_ekip e ON e.id = d.e WHERE d.k = $1 ORDER BY d.tarih DESC LIMIT 20', [k]))
+      .rows.map(x => ({ id: sayiAl(x.id), ad: x.ad, etiket: x.etiket, kimden: x.kimden }));
+  }
+  const l = []; for (const e of bellekEkip.values()) if (e.davet.has(k)) l.push({ id: e.id, ad: e.ad, etiket: e.etiket, kimden: e.davet.get(k) });
+  return l;
+}
+// ekip değişince çevrimiçi üyelerin etiketi güncellenir, odadakilere duyurulur
+async function ekipYenile(kler) {
+  for (const k of kler) {
+    const ps = oyuncuBul(p => p.k === k); if (!ps.length) continue;
+    let e = null; try { e = await ekipBul(k); } catch (x) {}
+    ekipOnb.set(k, e ? { id: e.id, et: e.etiket } : null);
+    for (const p of ps) { p.ek = e ? e.etiket : ''; const set = odalar.get(p.oda); if (set) yayin(set, { t: 'ek', id: p.id, ek: p.ek }); }
+  }
+}
+// ekipten çık: kurucu çıkarsa en eski üye kurucu olur, kimse kalmazsa ekip kapanır
+async function ekipCik(k) {
+  const e = await ekipBul(k); if (!e) return null;
+  if (db) {
+    await db.query('DELETE FROM se_ekip_uye WHERE k = $1', [k]);
+    if (e.kurucu === k) {
+      const r = await db.query('SELECT k FROM se_ekip_uye WHERE e = $1 ORDER BY tarih LIMIT 1', [e.id]);
+      if (r.rows[0]) await db.query('UPDATE se_ekip SET kurucu = $2 WHERE id = $1', [e.id, r.rows[0].k]);
+      else await db.query('DELETE FROM se_ekip WHERE id = $1', [e.id]);
+    }
+  } else {
+    e.uyeler.delete(k);
+    if (e.kurucu === k) { const s = [...e.uyeler].sort((a, b) => a[1] - b[1])[0]; if (s) e.kurucu = s[0]; else bellekEkip.delete(e.id); }
+  }
+  ekipOnb.set(k, null);
+  return e;
+}
+async function iliski(k, a) {
+  if ((await arkDurum(k, a)) === 'ok') return true;
+  const e1 = await ekipBul(k); if (!e1) return false;
+  const e2 = await ekipBul(a); return !!e2 && e2.id === e1.id;
+}
+async function yaninaOda(k, ad) {
+  const hk = String(ad || '').trim().toLocaleLowerCase('tr-TR'); if (hk === k) return 0;
+  const h = oyuncuBul(p => p.k === hk)[0]; if (!h) return 0;
+  return (await iliski(k, hk)) ? h.oda : 0;
+}
+const EKIP_AD = /^[0-9A-Za-zÇĞİÖŞÜçğıöşü _-]{3,20}$/, EKIP_ETIKET = /^[0-9A-ZÇĞİÖŞÜ]{2,4}$/;
+
+async function sosyal2(req, res, yol, ip) {
+  const metin = await govdeOku(req, 8192);
+  if (metin === null) return cevap(res, 413, { hata: 'İstek çok büyük' });
+  let m; try { m = JSON.parse(metin); } catch (e) { return cevap(res, 400, { hata: 'Bozuk istek' }); }
+  if (!m || typeof m !== 'object') return cevap(res, 400, { hata: 'Bozuk istek' });
+  if (yol === '/api/hesap-sil') {
+    // yasaklı hesaplar da kendi hesabını silebilsin diye yasak denetimi olmadan şifre doğrulanır
+    const k = String(m.ad || '').trim().toLocaleLowerCase('tr-TR');
+    if (!AD_KURALI.test(k)) return cevap(res, 400, { hata: 'Geçersiz oyuncu adı' });
+    if (!(await hesapBul(k))) return cevap(res, 404, { hata: 'Bu adla kayıtlı hesap yok' });
+    const g = (!db && FB_KEY) ? await girisFirebase(m.ad, m.key, ip) : await girisYap(String(m.ad || '').trim(), m.key, ip);
+    if (g.hata) return cevap(res, /yanıt vermiyor|Çok fazla|bekle/.test(g.hata) ? 503 : 403, { hata: /alınmış|şifre/.test(g.hata) ? 'Şifre yanlış' : g.hata });
+    const n = await hesapSilTam(g.k, 'Oyuncunun kendisi');
+    return cevap(res, n ? 200 : 404, n ? { ok: true } : { hata: 'Hesap bulunamadı' });
+  }
+  if (surumEski(m.v)) return cevap(res, 426, { hata: GUNCELLE_MSG, guncelle: 1 });
+  const g = await girisFn(m.ad, m.key, ip);
+  if (g.hata) return cevap(res, /yanıt vermiyor|Çok fazla|bekle/.test(g.hata) ? 503 : 403, { hata: g.hata });
+  const islem = String(m.islem || ''), simdi = Date.now();
+  const okuma = islem === 'liste' || islem === 'bilgi';
+  if (!okuma) { if (simdi - (sonSosyal2.get(g.k) || 0) < 300) return cevap(res, 429, { hata: 'Çok hızlı' }); sonSosyal2.set(g.k, simdi); }
+  const hk = String(m.kim || '').trim().toLocaleLowerCase('tr-TR');
+  const on = onlineHarita(), bilgi = x => ({ ad: x.ad, oda: on.get(x.k) || 0, rz: rozet(x.k) });
+
+  if (yol === '/api/arkadas') {
+    if (islem === 'liste') {
+      const L = await arkListe(g.k);
+      return cevap(res, 200, { ok: true, arkadas: L.arkadas.map(bilgi), gelen: L.gelen.map(x => x.ad), giden: L.giden.map(x => x.ad) });
+    }
+    if (!AD_KURALI.test(hk)) return cevap(res, 400, { hata: 'Geçersiz oyuncu adı' });
+    if (hk === g.k) return cevap(res, 400, { hata: 'Kendini ekleyemezsin 🙂' });
+    if (islem === 'ekle') {
+      const ad = await adBul(hk);
+      if (!ad) return cevap(res, 404, { hata: 'Bu adla oyuncu yok' });
+      const ben = await arkDurum(g.k, hk), o = await arkDurum(hk, g.k);
+      if (ben === 'ok') return cevap(res, 200, { ok: true, durum: 'zaten', ad });
+      if (o === 'istek') {                       // o da beni eklemişse doğrudan arkadaş olunur
+        await arkYaz(hk, g.k, 'ok'); await arkYaz(g.k, hk, 'ok');
+        haberVer(hk, '👥 ' + g.ad + ' ile artık arkadaşsınız');
+        return cevap(res, 200, { ok: true, durum: 'ok', ad });
+      }
+      const L = await arkListe(g.k);
+      if (L.arkadas.length + L.giden.length >= ARK_SINIR) return cevap(res, 400, { hata: 'En fazla ' + ARK_SINIR + ' arkadaş ve istek olabilir' });
+      await arkYaz(g.k, hk, 'istek');
+      haberVer(hk, '👥 ' + g.ad + ' sana arkadaşlık isteği gönderdi · 📱 Telefon → Arkadaşlar');
+      return cevap(res, 200, { ok: true, durum: 'istek', ad });
+    }
+    if (islem === 'kabul') {
+      if ((await arkDurum(hk, g.k)) !== 'istek') return cevap(res, 404, { hata: 'İstek bulunamadı' });
+      const L = await arkListe(g.k);
+      if (L.arkadas.length >= ARK_SINIR) return cevap(res, 400, { hata: 'En fazla ' + ARK_SINIR + ' arkadaş olabilir' });
+      await arkYaz(hk, g.k, 'ok'); await arkYaz(g.k, hk, 'ok');
+      haberVer(hk, '👥 ' + g.ad + ' arkadaşlık isteğini kabul etti');
+      return cevap(res, 200, { ok: true });
+    }
+    if (islem === 'ret' || islem === 'sil') { await arkSil(g.k, hk); return cevap(res, 200, { ok: true }); }
+    return cevap(res, 400, { hata: 'Bilinmeyen işlem' });
+  }
+
+  // ---- ekip
+  const e = await ekipBul(g.k);
+  if (islem === 'bilgi') {
+    let ekip = null;
+    if (e) {
+      const u = await ekipUyeler(e.id);
+      ekip = { id: e.id, ad: e.ad, etiket: e.etiket, kurucu: e.kurucu === g.k, kap: EKIP_SINIR,
+               uyeler: u.map(x => Object.assign(bilgi(x), { kurucu: x.k === e.kurucu || undefined, ben: x.k === g.k || undefined })) };
+    }
+    return cevap(res, 200, { ok: true, ekip, davetler: e ? [] : await ekipDavetler(g.k) });
+  }
+  if (islem === 'kur') {
+    if (e) return cevap(res, 400, { hata: 'Zaten bir ekiptesin' });
+    const ad = String(m.ekipAd || '').replace(/\s+/g, ' ').trim(), et = String(m.etiket || '').trim().toLocaleUpperCase('tr-TR');
+    if (!EKIP_AD.test(ad)) return cevap(res, 400, { hata: 'Ekip adı 3-20 karakter olmalı (harf, rakam, boşluk, - _)' });
+    if (!EKIP_ETIKET.test(et)) return cevap(res, 400, { hata: 'Etiket 2-4 harf/rakam olmalı (ör. KRL)' });
+    const ak = ad.toLocaleLowerCase('tr-TR');
+    let id = 0;
+    if (db) {
+      await hazir();
+      const r = await db.query('INSERT INTO se_ekip (ad, ak, etiket, kurucu) VALUES ($1, $2, $3, $4) ON CONFLICT (ak) DO NOTHING RETURNING id', [ad, ak, et, g.k]);
+      if (!r.rows[0]) return cevap(res, 409, { hata: 'Bu ekip adı alınmış' });
+      id = sayiAl(r.rows[0].id);
+      try { await db.query('INSERT INTO se_ekip_uye (k, e) VALUES ($1, $2)', [g.k, id]); }
+      catch (x) { await db.query('DELETE FROM se_ekip WHERE id = $1', [id]); return cevap(res, 400, { hata: 'Zaten bir ekiptesin' }); }
+      await db.query('DELETE FROM se_ekip_davet WHERE k = $1', [g.k]);
+    } else {
+      for (const x of bellekEkip.values()) if (x.ak === ak) return cevap(res, 409, { hata: 'Bu ekip adı alınmış' });
+      id = ++bellekEkipNo;
+      bellekEkip.set(id, { id, ad, ak, etiket: et, kurucu: g.k, uyeler: new Map([[g.k, simdi]]), davet: new Map() });
+      for (const x of bellekEkip.values()) x.davet.delete(g.k);
+    }
+    console.log(g.ad + ' ekip kurdu: [' + et + '] ' + ad);
+    await ekipYenile([g.k]);
+    return cevap(res, 200, { ok: true, id });
+  }
+  if (islem === 'kabul' || islem === 'ret') {
+    const id = Math.max(0, Math.floor(Number(m.id) || 0));
+    if (islem === 'ret') {
+      if (db) { await hazir(); await db.query('DELETE FROM se_ekip_davet WHERE e = $1 AND k = $2', [id, g.k]); } else { const x = bellekEkip.get(id); if (x) x.davet.delete(g.k); }
+      return cevap(res, 200, { ok: true });
+    }
+    if (e) return cevap(res, 400, { hata: 'Zaten bir ekiptesin · önce ayrılmalısın' });
+    const dav = (await ekipDavetler(g.k)).find(x => x.id === id);
+    if (!dav) return cevap(res, 404, { hata: 'Davet bulunamadı (ekip kapanmış olabilir)' });
+    if ((await ekipUyeler(id)).length >= EKIP_SINIR) return cevap(res, 400, { hata: 'Ekip dolu (' + EKIP_SINIR + ' kişi)' });
+    if (db) {
+      try { await db.query('INSERT INTO se_ekip_uye (k, e) VALUES ($1, $2)', [g.k, id]); } catch (x) { return cevap(res, 400, { hata: 'Zaten bir ekiptesin' }); }
+      await db.query('DELETE FROM se_ekip_davet WHERE k = $1', [g.k]);
+    } else { const x = bellekEkip.get(id); x.uyeler.set(g.k, simdi); for (const y of bellekEkip.values()) y.davet.delete(g.k); }
+    const u = await ekipUyeler(id);
+    for (const x of u) if (x.k !== g.k) haberVer(x.k, '🛡 ' + g.ad + ' ekibe katıldı');
+    await ekipYenile([g.k]);
+    return cevap(res, 200, { ok: true });
+  }
+  if (!e) return cevap(res, 400, { hata: 'Bir ekibe üye değilsin' });
+  if (islem === 'davet') {
+    if (!AD_KURALI.test(hk)) return cevap(res, 400, { hata: 'Geçersiz oyuncu adı' });
+    if (hk === g.k) return cevap(res, 400, { hata: 'Kendini davet edemezsin 🙂' });
+    const ad = await adBul(hk);
+    if (!ad) return cevap(res, 404, { hata: 'Bu adla oyuncu yok' });
+    const e2 = await ekipBul(hk);
+    if (e2) return cevap(res, 400, { hata: e2.id === e.id ? ad + ' zaten ekipte' : ad + ' başka bir ekipte' });
+    if ((await ekipUyeler(e.id)).length >= EKIP_SINIR) return cevap(res, 400, { hata: 'Ekip dolu (' + EKIP_SINIR + ' kişi)' });
+    if (db) { await hazir(); await db.query('INSERT INTO se_ekip_davet (e, k, kimden) VALUES ($1, $2, $3) ON CONFLICT (e, k) DO UPDATE SET kimden = EXCLUDED.kimden, tarih = now()', [e.id, hk, g.ad]); }
+    else bellekEkip.get(e.id).davet.set(hk, g.ad);
+    haberVer(hk, '🛡 ' + g.ad + ' seni [' + e.etiket + '] ' + e.ad + ' ekibine davet etti · 📱 Telefon → Ekip');
+    return cevap(res, 200, { ok: true, ad });
+  }
+  if (islem === 'ayril') {
+    const u = (await ekipUyeler(e.id)).map(x => x.k);
+    await ekipCik(g.k);
+    for (const k of u) if (k !== g.k) haberVer(k, '🛡 ' + g.ad + ' ekipten ayrıldı');
+    await ekipYenile([g.k]);
+    return cevap(res, 200, { ok: true });
+  }
+  if (e.kurucu !== g.k) return cevap(res, 403, { hata: 'Bunu sadece ekip kurucusu yapabilir' });
+  if (islem === 'at') {
+    if (!AD_KURALI.test(hk) || hk === g.k) return cevap(res, 400, { hata: 'Geçersiz oyuncu' });
+    const e2 = await ekipBul(hk);
+    if (!e2 || e2.id !== e.id) return cevap(res, 404, { hata: 'Bu oyuncu ekipte değil' });
+    await ekipCik(hk);
+    haberVer(hk, '🛡 [' + e.etiket + '] ' + e.ad + ' ekibinden çıkarıldın');
+    await ekipYenile([hk]);
+    return cevap(res, 200, { ok: true });
+  }
+  if (islem === 'dagit') {
+    const u = (await ekipUyeler(e.id)).map(x => x.k);
+    if (db) { await hazir(); await db.query('DELETE FROM se_ekip WHERE id = $1', [e.id]); } else bellekEkip.delete(e.id);
+    for (const k of u) if (k !== g.k) haberVer(k, '🛡 [' + e.etiket + '] ' + e.ad + ' ekibi dağıtıldı');
+    console.log(g.ad + ' ekibi dağıttı: [' + e.etiket + '] ' + e.ad);
+    await ekipYenile(u);
+    return cevap(res, 200, { ok: true });
+  }
+  return cevap(res, 400, { hata: 'Bilinmeyen işlem' });
+}
+
+// ---------- /hesap-sil: Google Play'in istediği web üzerinden hesap silme sayfası ----------
+const HESAP_SIL_HTML = `<!DOCTYPE html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Şehrin Efsanesi · Hesap Silme</title><style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b1220;color:#e8eef7;display:flex;justify-content:center;padding:28px 14px}
+.k{max-width:460px;width:100%;background:#141d30;border:1px solid #26324d;border-radius:18px;padding:24px}h1{font-size:22px;margin:0 0 6px}h1 span{color:#ffb020}
+p,li{color:#b8c4d8;font-size:14px;line-height:1.5}ul{padding-left:18px;margin:8px 0 16px}label{display:block;font-size:13px;font-weight:600;margin:12px 0 6px}
+input[type=text],input[type=password]{width:100%;padding:12px;border-radius:10px;border:1px solid #33415f;background:#0d1526;color:#fff;font-size:16px}
+.o{display:flex;gap:8px;align-items:flex-start;margin:14px 0;font-size:13px;color:#d6deea}.o input{margin-top:3px}
+button{width:100%;padding:13px;border:0;border-radius:12px;background:#e5484d;color:#fff;font-weight:700;font-size:16px;cursor:pointer}button:disabled{opacity:.55}
+#m{margin-top:14px;font-size:14px;min-height:20px}.ok{color:#5ad86a}.hata{color:#ff8a8a}small{display:block;margin-top:18px;color:#7f8ba3;font-size:12px}a{color:#7fb3ff}
+</style></head><body><div class="k"><h1>ŞEHRİN <span>EFSANESİ</span></h1><p><b>Hesabını ve verilerini kalıcı olarak sil</b></p>
+<p>Silinince şunlar geri getirilemeyecek şekilde silinir:</p><ul><li>Oyuncu hesabın (ad ve şifre)</li><li>Buluttaki oyun kaydın (para, araçlar, evler, ilerleme)</li>
+<li>Sohbet ve özel mesaj kayıtların</li><li>Şehirgram paylaşımların, beğenilerin ve şikayetlerin</li><li>Arkadaş listen ve ekip üyeliğin</li></ul>
+<form id="f"><label for="ad">Oyuncu adı</label><input id="ad" type="text" autocomplete="username" required maxlength="16">
+<label for="sf">Şifre</label><input id="sf" type="password" autocomplete="current-password" required>
+<label class="o"><input id="on" type="checkbox" required> Hesabımın ve bütün verilerimin kalıcı olarak silineceğini anlıyorum.</label>
+<button id="b" type="submit">Hesabımı kalıcı olarak sil</button></form><div id="m"></div>
+<small>Şifreni unuttuysan oyuncu adınla birlikte <a href="mailto:utkuefekocabas81@gmail.com?subject=%C5%9Eehrin%20Efsanesi%20hesap%20silme">utkuefekocabas81@gmail.com</a> adresine yaz; hesabın 30 gün içinde silinir.<br>Bu cihazdaki oyun ilerlemesini silmek için oyunu kaldırman yeterli.<br>© UEK Designer</small></div>
+<script>
+const $=i=>document.getElementById(i),m=$('m');
+async function ozet(t){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(t));return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('')}
+$('f').onsubmit=async e=>{e.preventDefault();const ad=$('ad').value.trim(),sf=$('sf').value;m.className='';
+ if(!window.crypto||!crypto.subtle){m.className='hata';m.textContent='Bu tarayıcı desteklenmiyor, başka bir tarayıcıyla dene.';return}
+ if(!confirm(ad+' hesabı ve bütün verileri kalıcı olarak silinsin mi? Bu geri alınamaz.'))return;
+ $('b').disabled=true;m.textContent='Siliniyor…';
+ try{const key=await ozet(ad.toLocaleLowerCase('tr-TR')+':'+sf);
+  const r=await fetch('/api/hesap-sil',{method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify({ad,key})});let j={};try{j=await r.json()}catch(x){}
+  if(r.ok&&j.ok){m.className='ok';m.textContent='✔ Hesabın ve bütün verilerin silindi.';$('f').reset();$('f').style.display='none'}
+  else{m.className='hata';m.textContent='⚠ '+(j.hata||('Hata '+r.status))}}
+ catch(x){m.className='hata';m.textContent='⚠ Sunucuya ulaşılamadı, biraz sonra tekrar dene.'}
+ $('b').disabled=false};
+</script></body></html>`;
 const KAYIT_ALANLARI = `
   CASE WHEN (j->>'money') ~ '^-?[0-9]+([.][0-9]+)?$' THEN (j->>'money')::numeric ELSE 0 END AS para,
   CASE WHEN jsonb_typeof(j->'owned') = 'array' THEN jsonb_array_length(j->'owned') ELSE 0 END AS arac,
@@ -1037,6 +1394,10 @@ const YONETIM_HTML = path.join(__dirname, 'yonetim.html');
 const server = http.createServer((req, res) => {
   let yol;
   try { yol = decodeURIComponent(req.url.split('?')[0]); } catch (e) { res.writeHead(400); return res.end(); }
+  if (yol === '/hesap-sil' || yol === '/hesap-sil/') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer' });
+    return res.end(HESAP_SIL_HTML);
+  }
   if (yol === '/yonetim' || yol === '/yonetim/') {
     return fs.readFile(YONETIM_HTML, (err, veri) => {
       if (err) { res.writeHead(404); return res.end('yonetim.html bulunamadi'); }
